@@ -3940,31 +3940,42 @@ class NetZeroMailApp:
             return
         self.storage_monitor_running = True
 
-        protected_paths = tuple(
-            path for path in (self.current_render_dir, self.email_full_render_dir)
-            if path is not None
-        )
+        protected = [self.current_render_dir, self.email_full_render_dir]
+        if self.selected_uidl:
+            protected.append(RENDER_CACHE / uidl_key(self.selected_uidl))
+        if self.email_window_uidl:
+            protected.append(RENDER_CACHE / uidl_key(self.email_window_uidl))
+        protected_paths = tuple(path for path in protected if path is not None)
         updater_busy = bool(self.updater and self.updater.is_checking)
         install_dir = self._storage_locations()[1].parent
+        if force_cleanup:
+            self.storage_last_auto_cleanup = time.monotonic()
 
         def worker():
-            before = get_storage_report(self._storage_locations())
+            before = {"volumes": [], "low": False, "auto_cleanup": False, "critical": False}
+            after = before
             cleanup = {"freed_bytes": 0, "removed_count": 0, "removed_items": [], "trimmed_logs": []}
-            should_auto_clean = (
-                before.get("auto_cleanup")
-                and (time.monotonic() - self.storage_last_auto_cleanup) >= STORAGE_AUTO_CLEAN_COOLDOWN_SECONDS
-            )
-            if force_cleanup or should_auto_clean:
-                if should_auto_clean and not force_cleanup:
-                    self.storage_last_auto_cleanup = time.monotonic()
-                cleanup = cleanup_safe_storage(
-                    data_dir=BASE,
-                    render_cache=RENDER_CACHE,
-                    install_dir=install_dir,
-                    protected_paths=protected_paths,
-                    updater_busy=updater_busy,
+            error = None
+            try:
+                before = get_storage_report(self._storage_locations())
+                should_auto_clean = (
+                    before.get("auto_cleanup")
+                    and (time.monotonic() - self.storage_last_auto_cleanup) >= STORAGE_AUTO_CLEAN_COOLDOWN_SECONDS
                 )
-            after = get_storage_report(self._storage_locations())
+                if force_cleanup or should_auto_clean:
+                    if should_auto_clean and not force_cleanup:
+                        self.storage_last_auto_cleanup = time.monotonic()
+                    cleanup = cleanup_safe_storage(
+                        data_dir=BASE,
+                        render_cache=RENDER_CACHE,
+                        install_dir=install_dir,
+                        protected_paths=protected_paths,
+                        updater_busy=updater_busy,
+                    )
+                after = get_storage_report(self._storage_locations())
+            except Exception as exc:
+                error = str(exc)
+                after = before
 
             def finish():
                 self.storage_monitor_running = False
@@ -3972,7 +3983,9 @@ class NetZeroMailApp:
                     return
                 self._update_storage_button(after)
                 freed = int(cleanup.get("freed_bytes", 0))
-                if freed:
+                if error:
+                    self.status.config(text="Storage check failed: " + error[:140])
+                elif freed:
                     message = f"Storage cleanup freed {format_bytes(freed)}."
                     if after.get("low"):
                         message += " Disk space is still low; remove or move other files in Windows."
@@ -3983,7 +3996,9 @@ class NetZeroMailApp:
                     self.status.config(text="Low disk space detected. Safe cleanup is limited to temporary app files.")
                 if show_result:
                     summary = self._storage_report_text(after)
-                    if freed:
+                    if error:
+                        summary += "\n\nCleanup could not complete: " + error[:500]
+                    elif freed:
                         summary += f"\n\nSafe cleanup freed {format_bytes(freed)} across {cleanup.get('removed_count', 0)} items."
                     else:
                         summary += "\n\nNo eligible temporary files or old backups needed cleanup."
