@@ -31,10 +31,16 @@ A public repository is used so every installation can retrieve release metadata 
    ```
 
 5. Sign in to GitHub in the browser if prompted. The script creates the public `thdev-afk/NetZeroMail` repository, pushes the source, and pushes the `v1.8.0` release tag.
-6. GitHub Actions builds the Windows EXE and publishes `NetZeroMail_Update.zip` plus its SHA-256 file. Watch the Actions page linked by the script.
-7. When the workflow completes, open NetZero Mail and choose **Updates → Check Now**.
+6. GitHub Actions builds the Windows EXE, the manual installer `NetZeroMail-Setup.exe`, and the verified updater ZIP. The release includes SHA-256 checksum files for the installer and updater package. Watch the Actions page linked by the script.
+7. When the workflow completes, open the GitHub **Releases** page. Download `NetZeroMail-Setup.exe` for a normal manual installation, or use NetZero Mail → **Updates → Check Now** for the in-app update path.
 
 The GitHub connector available to this session can manage files and existing repositories but does not offer a create-new-repository operation, so the included GitHub CLI script performs that one-time repository creation under the connected account.
+
+### Manual Windows installation
+
+Every GitHub release includes `NetZeroMail-Setup.exe` and `NetZeroMail-Setup.exe.sha256`. Download and run the setup file to install NetZero Mail without Python or a separate dependency setup. The installer is per-user by default (no administrator account required), installs under `%LOCALAPPDATA%\Programs\NetZero Mail`, adds a Start Menu shortcut, and offers an optional desktop shortcut. You can choose another install folder.
+
+The installer only manages application program files and shortcuts. It does not delete, move, or replace `%APPDATA%\NetZeroMail`, which holds mail, contacts, account settings, saved credentials, LAN pairing information, and update state. Uninstalling the application also leaves that data folder intact.
 
 ### Publishing future versions
 
@@ -48,7 +54,7 @@ git push origin main
 git push origin v1.8.1
 ```
 
-The tag-triggered Windows workflow compiles `NetZeroMail.exe`, creates the update ZIP containing the executable and Python source files, calculates its SHA-256 checksum, and publishes the GitHub release. Keep the tag version and `APP_VERSION` equal.
+The tag-triggered Windows workflow compiles `NetZeroMail.exe`, builds `NetZeroMail-Setup.exe` with Inno Setup, creates the verified update ZIP, calculates SHA-256 checksums, and publishes all assets to the GitHub release. The manual installer defaults to a per-user installation under `%LOCALAPPDATA%\Programs\NetZero Mail`, adds a Start Menu shortcut, offers an optional desktop shortcut, and does not delete or overwrite the separate mailbox and settings data under `%APPDATA%\NetZeroMail`. Keep the tag version and `APP_VERSION` equal.
 
 ## Development
 
