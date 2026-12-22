@@ -1,0 +1,133 @@
+name: Automatic NetZero Mail Build and Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: netzero-automatic-release
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Check out latest main source and tags
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Python build dependencies
+        run: python -m pip install --upgrade pip pyinstaller -r requirements.txt
+      - name: Test the source before releasing
+        shell: pwsh
+        run: |
+          python -m py_compile main.py lan_sync.py updater.py
+          if ($LASTEXITCODE -ne 0) { throw 'Python compilation failed.' }
+          python -m unittest discover -s tests -v
+          if ($LASTEXITCODE -ne 0) { throw 'Unit tests failed; no release was published.' }
+      - name: Bump patch version, tag, build and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRIGGER_SHA: ${{ github.sha }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # If an earlier queued run already published a release containing this
+          # push, do not publish the same source a second time.
+          $latestTag = gh release list --limit 1 --json tagName --jq '.[0].tagName'
+          if ($LASTEXITCODE -eq 0 -and $latestTag) {
+            git fetch origin "refs/tags/$latestTag:refs/tags/$latestTag" 2>$null
+            if ($LASTEXITCODE -eq 0) {
+              git merge-base --is-ancestor $env:TRIGGER_SHA "$latestTag^{commit}"
+              if ($LASTEXITCODE -eq 0) {
+                Write-Host "This push is already included in release $latestTag. Skipping duplicate release."
+                exit 0
+              }
+            }
+          }
+
+          # Rebase the checked-out main branch in case another commit arrived
+          # while this run was waiting for its concurrency slot.
+          git pull --rebase origin main
+          if ($LASTEXITCODE -ne 0) { throw 'Could not update the build checkout to the latest main branch.' }
+
+          $source = Get-Content main.py -Raw
+          $match = [regex]::Match($source, 'APP_VERSION\s*=\s*"(\d+)\.(\d+)\.(\d+)"')
+          if (!$match.Success) { throw 'Could not read a three-part APP_VERSION from main.py.' }
+          $major = [int]$match.Groups[1].Value
+          $minor = [int]$match.Groups[2].Value
+          $patch = [int]$match.Groups[3].Value + 1
+          $version = "$major.$minor.$patch"
+          $tag = "v$version"
+
+          if (git tag --list $tag) { throw "Tag $tag already exists. Update APP_VERSION in main.py before the next automatic release." }
+
+          $updated = [regex]::Replace(
+            $source,
+            'APP_VERSION\s*=\s*"\d+\.\d+\.\d+"',
+            ('APP_VERSION = "' + $version + '"'),
+            1
+          )
+          Set-Content -LiteralPath main.py -Value $updated -Encoding utf8
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add main.py
+          git commit -m "chore: bump NetZero Mail version to $version [skip ci]"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not commit the automatic version bump.' }
+          git tag -a $tag -m "NetZero Mail $tag"
+          if ($LASTEXITCODE -ne 0) { throw "Could not create tag $tag." }
+          git push origin HEAD:main
+          if ($LASTEXITCODE -ne 0) { throw 'Could not push the version bump to main. Check branch protection and GitHub Actions write permissions.' }
+          git push origin $tag
+          if ($LASTEXITCODE -ne 0) { throw "Could not push release tag $tag." }
+
+          "APP_RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "APP_RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          pyinstaller --noconfirm --clean --onefile --windowed --name NetZeroMail --collect-all cryptography --collect-all PIL --collect-all pystray --collect-all tkinterweb main.py
+          if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed to build NetZeroMail.exe.' }
+
+          choco install innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install Inno Setup.' }
+          $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+          $isccCandidates = @((Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'), (Join-Path $pf86 'Inno Setup 6\ISCC.exe'))
+          $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (!$iscc) { throw 'Inno Setup compiler was not found.' }
+          & $iscc "/DAppVersion=$version" "/DSourceExe=$((Join-Path $PWD 'dist\NetZeroMail.exe'))" 'installer\NetZeroMail.iss'
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed to build NetZeroMail-Setup.exe.' }
+          if (!(Test-Path 'release_output\NetZeroMail-Setup.exe')) { throw 'The manual installer was not created.' }
+
+          $installerHash = (Get-FileHash 'release_output\NetZeroMail-Setup.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -NoNewline -Encoding ascii 'release_output\NetZeroMail-Setup.exe.sha256' $installerHash
+
+          $bundle = Join-Path $PWD 'release_bundle'
+          New-Item -ItemType Directory -Force -Path $bundle | Out-Null
+          Copy-Item main.py, lan_sync.py, updater.py -Destination $bundle
+          Copy-Item dist\NetZeroMail.exe -Destination $bundle
+          @{ version = $version; product = 'NetZero Mail'; update_format = 1 } |
+            ConvertTo-Json | Set-Content -Encoding ascii (Join-Path $bundle 'update.json')
+          Compress-Archive -Path (Join-Path $bundle '*') -DestinationPath NetZeroMail_Update.zip -Force
+          $updateHash = (Get-FileHash NetZeroMail_Update.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -NoNewline -Encoding ascii 'NetZeroMail_Update.zip.sha256' $updateHash
+
+          $assets = @(
+            'NetZeroMail_Update.zip',
+            'NetZeroMail_Update.zip.sha256',
+            'dist\NetZeroMail.exe',
+            'release_output\NetZeroMail-Setup.exe',
+            'release_output\NetZeroMail-Setup.exe.sha256'
+          )
+          gh release create $tag @assets --title "NetZero Mail $tag" --notes "Automatic Windows release. Download NetZeroMail-Setup.exe for a normal manual installation, or use NetZeroMail_Update.zip for in-app verified updates." --latest
+          if ($LASTEXITCODE -ne 0) { throw "GitHub failed to publish release $tag." }
