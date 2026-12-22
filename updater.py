@@ -163,7 +163,7 @@ try {
     New-Item -ItemType Directory -Force -Path $backup | Out-Null
 
     if ([string]$job.mode -eq "source") {
-        $names = @("main.py", "lan_sync.py", "updater.py")
+        $names = @("main.py", "lan_sync.py", "updater.py", "storage_tools.py")
         foreach ($name in $names) {
             $source = Join-Path $stage $name
             if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Staged update is missing $name" }
@@ -224,7 +224,7 @@ catch {
     if (!$installComplete -and $backup -and (Test-Path -LiteralPath $backup -PathType Container)) {
         try {
             if ([string]$job.mode -eq "source") {
-                foreach ($name in @("main.py", "lan_sync.py", "updater.py")) {
+                foreach ($name in @("main.py", "lan_sync.py", "updater.py", "storage_tools.py")) {
                     $saved = Join-Path $backup $name
                     if (Test-Path -LiteralPath $saved -PathType Leaf) {
                         Copy-Item -LiteralPath $saved -Destination (Join-Path $job.install_dir $name) -Force
