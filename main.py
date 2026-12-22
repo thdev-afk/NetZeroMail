@@ -2100,6 +2100,7 @@ class NetZeroMailApp:
         window.protocol("WM_DELETE_WINDOW", self._close_updates_window)
 
     def _close_updates_window(self):
+        window = self.update_window
         if self.update_progress_bar is not None:
             try:
                 self.update_progress_bar.stop()
@@ -2112,6 +2113,11 @@ class NetZeroMailApp:
         self.update_auto_var = None
         self.update_progress_bar = None
         self.update_percent_label = None
+        if window is not None:
+            try:
+                window.destroy()
+            except tk.TclError:
+                pass
 
     def check_updates_now(self):
         if self.updater is None:
@@ -2121,11 +2127,14 @@ class NetZeroMailApp:
         if not self.updater.check_async(force=True):
             self.update_status_text = "An update check is already running."
             self._apply_update_progress({"phase": "checking", "status": self.update_status_text, "percent": None})
-            self._apply_update_result({"status": self.update_status_text, "ready": self.updater.has_staged_update})
         else:
             self.update_status_text = "Checking GitHub for a stable release..."
             self._apply_update_progress({"phase": "checking", "status": self.update_status_text, "percent": None})
-            self._apply_update_result({"status": self.update_status_text, "ready": self.updater.has_staged_update})
+        # Keep an already-staged update installable while a fresh check runs.
+        if hasattr(self, "updates_button"):
+            self.updates_button.config(text="Install Update" if self.updater.has_staged_update else "Updates")
+        if self.update_install_button is not None:
+            self.update_install_button.config(state="normal" if self.updater.has_staged_update else "disabled")
 
     def install_staged_update(self):
         if self.updater is None or not self.updater.has_staged_update:
