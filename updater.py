@@ -872,20 +872,55 @@ class GitHubUpdater:
         creation_flags = 0
         if os.name == "nt":
             creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        helper_console_log = self.updates_dir / "apply-helper-output.log"
         try:
-            helper_process = subprocess.Popen(
-                [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", str(helper), "-JobFile", str(job_file)],
-                cwd=str(self.install_dir),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                close_fds=True,
-                creationflags=creation_flags,
-            )
+            # Keep the helper detached from the main app, but do not hide its
+            # own Windows Forms status window. Capture PowerShell startup
+            # output so policy/AV launch failures are diagnosable.
+            with helper_console_log.open("ab") as helper_output:
+                helper_process = subprocess.Popen(
+                    [
+                        powershell,
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-STA",
+                        "-ExecutionPolicy",
+                        "RemoteSigned",
+                        "-File",
+                        str(helper),
+                        "-JobFile",
+                        str(job_file),
+                    ],
+                    cwd=str(self.install_dir),
+                    stdin=subprocess.DEVNULL,
+                    stdout=helper_output,
+                    stderr=subprocess.STDOUT,
+                    close_fds=True,
+                    creationflags=creation_flags,
+                )
+            time.sleep(0.75)
             if helper_process.poll() is not None:
-                raise RuntimeError(f"Update helper exited immediately with code {helper_process.returncode}.")
-            self._log(f"Started update helper PID {helper_process.pid} for version {result.get('version')}; waiting for app PID {parent_pid}.")
-            return True, f"Update {result.get('version')} is queued. The installer will run after NetZero Mail closes."
+                startup_output = ""
+                try:
+                    startup_output = helper_console_log.read_text(encoding="utf-8", errors="replace")[-4000:].strip()
+                except OSError:
+                    pass
+                detail = f"Update helper exited immediately with code {helper_process.returncode}."
+                if startup_output:
+                    detail += f" PowerShell output: {startup_output}"
+                raise RuntimeError(detail)
+            self._log(
+                f"Started visible update helper PID {helper_process.pid} for version "
+                f"{result.get('version')}; its status window will report installation progress."
+            )
+            return True, (
+                f"Update {result.get('version')} is queued. A separate installation window "
+                "will show progress and any errors after NetZero Mail closes."
+            )
         except Exception as exc:
             self._log(f"Could not start update helper: {exc}")
-            return False, f"Could not start the update installer: {exc}"
+            return False, (
+                f"Could not start the update installer: {exc}. "
+                "Check apply-helper-output.log and your antivirus Protection History "
+                "for a blocked PowerShell process. Do not turn off antivirus protection."
+            )
