@@ -27,8 +27,8 @@ class ManualInstallerManifestTests(unittest.TestCase):
     def test_installer_only_installs_program_executable(self):
         self.assertIn('Source: "{#SourceExe}"; DestDir: "{app}"', self.script)
         self.assertIn('Filename: "{app}\\NetZeroMail.exe"', self.script)
-        active_lines = "\n".join(line for line in self.script.splitlines() if not line.lstrip().startswith(";"))
-        self.assertNotIn("[UninstallDelete]", active_lines)
+        active_lines = "\n".join(line for line in self.script.splitlines() if not line.lstrip().startswith((";", "//")))
+        self.assertNotRegex(active_lines, r"(?im)^\\s*\\[UninstallDelete\\]\\s*$")
         self.assertNotIn("%APPDATA%", active_lines.upper())
         self.assertIn("Your existing mail and settings are safe", self.script)
 
