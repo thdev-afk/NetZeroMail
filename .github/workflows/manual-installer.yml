@@ -31,7 +31,7 @@ jobs:
         run: choco install innosetup --no-progress -y
       - name: Build installer and attach it to the matching release
         env:
-          GH_TOKEN: \${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
           $source = Get-Content main.py -Raw
