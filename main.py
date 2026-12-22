@@ -224,7 +224,7 @@ def clear_password():
 
 
 def get_registered_install_executable():
-    """Return the canonical EXE path saved by the per-user installer."""
+    """Find the current installed EXE, preferring the installer's canonical path."""
     if os.name != "nt":
         return None
     try:
@@ -234,8 +234,56 @@ def get_registered_install_executable():
         candidate = Path(str(value)).expanduser()
         if candidate.is_file():
             return candidate.resolve()
-    except (OSError, ValueError, TypeError):
+    except Exception:
         pass
+
+    # Older installs did not record a canonical path. Fall back to their
+    # Windows uninstall registrations and select the highest installed version.
+    try:
+        import winreg
+        uninstall_root = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
+        candidates = []
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, uninstall_root) as root:
+            count = winreg.QueryInfoKey(root)[0]
+            for index in range(count):
+                try:
+                    subkey_name = winreg.EnumKey(root, index)
+                    with winreg.OpenKey(root, subkey_name) as entry:
+                        display_name = winreg.QueryValueEx(entry, "DisplayName")[0]
+                        publisher = winreg.QueryValueEx(entry, "Publisher")[0]
+                        if str(display_name).casefold() != APP_NAME.casefold():
+                            continue
+                        if str(publisher).casefold() != "thdev-afk":
+                            continue
+                        display_icon = ""
+                        install_location = ""
+                        display_version = ""
+                        try:
+                            display_icon = str(winreg.QueryValueEx(entry, "DisplayIcon")[0])
+                        except OSError:
+                            pass
+                        try:
+                            install_location = str(winreg.QueryValueEx(entry, "InstallLocation")[0])
+                        except OSError:
+                            pass
+                        try:
+                            display_version = str(winreg.QueryValueEx(entry, "DisplayVersion")[0])
+                        except OSError:
+                            pass
+
+                    exe_text = display_icon.split(",", 1)[0].strip().strip('"')
+                    candidate = Path(exe_text).expanduser() if exe_text else Path()
+                    if not candidate.is_file() and install_location:
+                        candidate = Path(install_location).expanduser() / "NetZeroMail.exe"
+                    if not candidate.is_file():
+                        continue
+                    match = re.search(r"(\d+(?:\.\d+){1,3})", display_version)
+                    version = tuple(int(part) for part in match.group(1).split(".")) if match else (0,)
+                    candidates.append((version, str(candidate.resolve())))
+                except (OSError, ValueError, TypeError):
+                    continue
+        if candidates:
+            return Path(max(candidates, key=lambda item: (item[0], item[1]))[1])
     except Exception:
         pass
     return None
