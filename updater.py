@@ -48,6 +48,76 @@ function Write-Log([string]$message) {
         Add-Content -LiteralPath $logFile -Value ("{0} {1}" -f (Get-Date -Format o), $message)
     } catch {}
 }
+function Get-UninstallerExe([string]$command) {
+    if ([string]::IsNullOrWhiteSpace($command)) { return $null }
+    if ($command -match '^\s*"([^"]+\.exe)"') { return $Matches[1] }
+    if ($command -match '^\s*(.+?\.exe)(?:\s|$)') { return $Matches[1].Trim() }
+    return $null
+}
+function Remove-OlderNetZeroInstalls {
+    if ([string]$job.mode -ne "frozen") { return }
+    $root = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall"
+    if (!(Test-Path -LiteralPath $root)) { return }
+
+    $targetDir = [IO.Path]::GetFullPath([string]$job.install_dir).TrimEnd('\')
+    $activeUninstaller = ""
+    try {
+        $appKey = Get-ItemProperty -LiteralPath "HKCU:\Software\NetZeroMail" -ErrorAction Stop
+        $activeUninstaller = [string]$appKey.UninstallerPath
+    } catch {}
+
+    foreach ($key in @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
+        try {
+            $entry = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction Stop
+            if ([string]$entry.DisplayName -cne "NetZero Mail" -or [string]$entry.Publisher -cne "thdev-afk") { continue }
+            $uninstaller = Get-UninstallerExe ([string]$entry.UninstallString)
+            if ($uninstaller -and $activeUninstaller -and
+                [string]::Equals($uninstaller, $activeUninstaller, [StringComparison]::OrdinalIgnoreCase)) {
+                continue
+            }
+
+            if ($uninstaller) {
+                $oldDir = [IO.Path]::GetFullPath((Split-Path -Parent $uninstaller)).TrimEnd('\')
+                if ([string]::Equals($oldDir, $targetDir, [StringComparison]::OrdinalIgnoreCase)) {
+                    # Never execute a second uninstaller from the active folder.
+                    if ($activeUninstaller) {
+                        Remove-Item -LiteralPath $key.PSPath -Recurse -Force -ErrorAction SilentlyContinue
+                        Write-Log "Removed duplicate NetZero Mail uninstall registration in the current folder."
+                    }
+                    continue
+                }
+                if (Test-Path -LiteralPath $uninstaller -PathType Leaf) {
+                    Write-Log "Removing older NetZero Mail installation from $oldDir."
+                    $process = Start-Process -FilePath $uninstaller -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -WorkingDirectory $oldDir -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop
+                    Write-Log "Older NetZero Mail uninstaller exited with code $($process.ExitCode)."
+                } else {
+                    Remove-Item -LiteralPath $key.PSPath -Recurse -Force -ErrorAction SilentlyContinue
+                    Write-Log "Removed an orphaned NetZero Mail uninstall registration."
+                }
+            } else {
+                Remove-Item -LiteralPath $key.PSPath -Recurse -Force -ErrorAction SilentlyContinue
+                Write-Log "Removed an orphaned NetZero Mail uninstall registration."
+            }
+        } catch {
+            Write-Log ("Could not clean one older install entry: " + $_.Exception.Message)
+        }
+    }
+
+    # An older uninstaller may have removed the shared Start Menu shortcut.
+    try {
+        $programs = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
+        if (Test-Path -LiteralPath $programs -PathType Container) {
+            $shell = New-Object -ComObject WScript.Shell
+            $shortcut = $shell.CreateShortcut((Join-Path $programs "NetZero Mail.lnk"))
+            $shortcut.TargetPath = [string]$job.target_exe
+            $shortcut.WorkingDirectory = $targetDir
+            $shortcut.IconLocation = [string]$job.target_exe
+            $shortcut.Save()
+        }
+    } catch {
+        Write-Log ("Could not refresh the Start Menu shortcut: " + $_.Exception.Message)
+    }
+}
 try {
     $job = Get-Content -LiteralPath $JobFile -Raw | ConvertFrom-Json
     $logFile = Join-Path $job.data_dir "updates\apply.log"
@@ -92,6 +162,11 @@ try {
 
     $installComplete = $true
     Write-Log "Update $($job.version) installed and verified successfully."
+    try {
+        Remove-OlderNetZeroInstalls
+    } catch {
+        Write-Log ("Older-install cleanup was skipped: " + $_.Exception.Message)
+    }
     try {
         $statusFile = Join-Path $job.data_dir "updates\update-status.json"
         @{ version = [string]$job.version; installed = $true; installed_at = (Get-Date -Format o); restart = "pending" } |
