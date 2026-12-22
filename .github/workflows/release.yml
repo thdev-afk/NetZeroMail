@@ -42,6 +42,22 @@ jobs:
       - name: Build Windows executable
         shell: pwsh
         run: pyinstaller --noconfirm --clean --onefile --windowed --name NetZeroMail --collect-all cryptography --collect-all PIL --collect-all pystray --collect-all tkinterweb main.py
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+      - name: Build manual Windows installer
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+          $isccCandidates = @((Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'), (Join-Path $pf86 'Inno Setup 6\ISCC.exe'))
+          $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (!$iscc) { throw 'Inno Setup compiler was not found.' }
+          & $iscc "/DAppVersion=$version" "/DSourceExe=$((Join-Path $PWD 'dist\NetZeroMail.exe'))" 'installer\NetZeroMail.iss'
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed to build NetZeroMail-Setup.exe.' }
+          if (!(Test-Path 'release_output\NetZeroMail-Setup.exe')) { throw 'The manual installer was not created.' }
+          $hash = (Get-FileHash 'release_output\NetZeroMail-Setup.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -NoNewline -Encoding ascii 'release_output\NetZeroMail-Setup.exe.sha256' $hash
       - name: Create updater package and checksum
         shell: pwsh
         run: |
@@ -59,4 +75,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh release create $env:GITHUB_REF_NAME NetZeroMail_Update.zip NetZeroMail_Update.zip.sha256 dist\NetZeroMail.exe --title "NetZero Mail $env:GITHUB_REF_NAME" --notes "Windows release. The application checks this release feed for verified background updates." --latest
+          gh release create $env:GITHUB_REF_NAME NetZeroMail_Update.zip NetZeroMail_Update.zip.sha256 dist\NetZeroMail.exe release_output\NetZeroMail-Setup.exe release_output\NetZeroMail-Setup.exe.sha256 --title "NetZero Mail $env:GITHUB_REF_NAME" --notes "Windows release. Download NetZeroMail-Setup.exe for a normal manual installation, or use NetZeroMail_Update.zip for in-app verified updates." --latest
