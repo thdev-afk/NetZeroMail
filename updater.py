@@ -41,11 +41,139 @@ $job = $null
 $logFile = Join-Path (Split-Path -Parent $JobFile) "apply.log"
 $backup = $null
 $installComplete = $false
+$script:UpdateForm = $null
+$script:UpdateStatusLabel = $null
+$script:UpdateProgress = $null
+$script:UpdateLog = $null
+$script:UpdateCloseButton = $null
+$script:UpdateWindowAvailable = $false
+$script:UpdateFailed = $false
+
+function Update-UpdateWindow([string]$status, $percent = $null) {
+    try {
+        if (!$script:UpdateForm -or $script:UpdateForm.IsDisposed) { return }
+        if ($script:UpdateStatusLabel -and !$script:UpdateStatusLabel.IsDisposed) {
+            $script:UpdateStatusLabel.Text = $status
+        }
+        if ($script:UpdateProgress -and !$script:UpdateProgress.IsDisposed) {
+            if ($null -eq $percent) {
+                $script:UpdateProgress.Style = [System.Windows.Forms.ProgressBarStyle]::Marquee
+                $script:UpdateProgress.MarqueeAnimationSpeed = 24
+            } else {
+                $script:UpdateProgress.Style = [System.Windows.Forms.ProgressBarStyle]::Continuous
+                $script:UpdateProgress.Value = [Math]::Max(0, [Math]::Min(100, [int]$percent))
+            }
+        }
+        [System.Windows.Forms.Application]::DoEvents()
+    } catch {}
+}
+
+function Initialize-UpdateWindow {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        Add-Type -AssemblyName System.Drawing
+        [System.Windows.Forms.Application]::EnableVisualStyles()
+
+        $form = New-Object System.Windows.Forms.Form
+        $form.Text = "NetZero Mail Update"
+        $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+        $form.ClientSize = New-Object System.Drawing.Size(650, 440)
+        $form.MinimumSize = New-Object System.Drawing.Size(600, 400)
+        $form.ShowInTaskbar = $true
+        $form.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+
+        $heading = New-Object System.Windows.Forms.Label
+        $heading.Text = "NetZero Mail is installing an update"
+        $heading.Font = New-Object System.Drawing.Font("Segoe UI", 13, [System.Drawing.FontStyle]::Bold)
+        $heading.Location = New-Object System.Drawing.Point(16, 14)
+        $heading.Size = New-Object System.Drawing.Size(610, 28)
+
+        $status = New-Object System.Windows.Forms.Label
+        $status.Text = "Starting update helper..."
+        $status.Location = New-Object System.Drawing.Point(18, 54)
+        $status.Size = New-Object System.Drawing.Size(610, 38)
+
+        $progress = New-Object System.Windows.Forms.ProgressBar
+        $progress.Location = New-Object System.Drawing.Point(18, 98)
+        $progress.Size = New-Object System.Drawing.Size(610, 22)
+        $progress.Style = [System.Windows.Forms.ProgressBarStyle]::Marquee
+        $progress.MarqueeAnimationSpeed = 24
+
+        $log = New-Object System.Windows.Forms.TextBox
+        $log.Location = New-Object System.Drawing.Point(18, 132)
+        $log.Size = New-Object System.Drawing.Size(610, 250)
+        $log.Multiline = $true
+        $log.ReadOnly = $true
+        $log.ScrollBars = [System.Windows.Forms.ScrollBars]::Vertical
+        $log.WordWrap = $true
+        $log.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
+
+        $close = New-Object System.Windows.Forms.Button
+        $close.Text = "Close"
+        $close.Location = New-Object System.Drawing.Point(528, 394)
+        $close.Size = New-Object System.Drawing.Size(100, 30)
+        $close.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right
+        $close.Enabled = $false
+        $close.Add_Click({ $script:UpdateForm.Close() })
+
+        $form.Controls.Add($heading)
+        $form.Controls.Add($status)
+        $form.Controls.Add($progress)
+        $form.Controls.Add($log)
+        $form.Controls.Add($close)
+
+        $script:UpdateForm = $form
+        $script:UpdateStatusLabel = $status
+        $script:UpdateProgress = $progress
+        $script:UpdateLog = $log
+        $script:UpdateCloseButton = $close
+        $script:UpdateWindowAvailable = $true
+        $form.Show()
+        $form.Activate()
+        [System.Windows.Forms.Application]::DoEvents()
+    } catch {
+        $script:UpdateWindowAvailable = $false
+        Write-Log ("Could not create the installation status window: " + $_.Exception.Message)
+        Write-Host "NetZero Mail update window could not be opened. Details are being written to apply.log."
+    }
+}
+
+function Complete-UpdateWindow([bool]$success, [string]$message) {
+    if ($success) {
+        Update-UpdateWindow $message 100
+        if ($script:UpdateStatusLabel) { $script:UpdateStatusLabel.ForeColor = [System.Drawing.Color]::DarkGreen }
+    } else {
+        Update-UpdateWindow $message 0
+        if ($script:UpdateStatusLabel) { $script:UpdateStatusLabel.ForeColor = [System.Drawing.Color]::Firebrick }
+    }
+    if ($script:UpdateCloseButton -and !$script:UpdateCloseButton.IsDisposed) {
+        $script:UpdateCloseButton.Enabled = $true
+        $script:UpdateCloseButton.Text = "Close"
+    }
+    try { [System.Windows.Forms.Application]::DoEvents() } catch {}
+}
+
+function Wait-ForUpdateWindowClose {
+    try {
+        while ($script:UpdateForm -and !$script:UpdateForm.IsDisposed) {
+            [System.Windows.Forms.Application]::DoEvents()
+            Start-Sleep -Milliseconds 100
+        }
+    } catch {}
+}
+
 function Write-Log([string]$message) {
     try {
         $logDir = Split-Path -Parent $logFile
         New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-        Add-Content -LiteralPath $logFile -Value ("{0} {1}" -f (Get-Date -Format o), $message)
+        $line = "{0} {1}" -f (Get-Date -Format o), $message
+        Add-Content -LiteralPath $logFile -Value $line
+        if ($script:UpdateLog -and !$script:UpdateLog.IsDisposed) {
+            $script:UpdateLog.AppendText($line + [Environment]::NewLine)
+            $script:UpdateLog.SelectionStart = $script:UpdateLog.TextLength
+            $script:UpdateLog.ScrollToCaret()
+            [System.Windows.Forms.Application]::DoEvents()
+        }
     } catch {}
 }
 function Get-UninstallerExe([string]$command) {
@@ -151,12 +279,18 @@ function Remove-OlderNetZeroInstalls {
 try {
     $job = Get-Content -LiteralPath $JobFile -Raw | ConvertFrom-Json
     $logFile = Join-Path $job.data_dir "updates\apply.log"
+    Initialize-UpdateWindow
+    Update-UpdateWindow "Preparing NetZero Mail $($job.version) update..." 3
     Write-Log "Update helper started for version $($job.version)."
+    Write-Log "A visible installation status window is active."
     Write-Log "Waiting for NetZero Mail process $($job.parent_pid) to exit."
+    Update-UpdateWindow "Waiting for NetZero Mail to close safely..." $null
     while (Get-Process -Id ([int]$job.parent_pid) -ErrorAction SilentlyContinue) {
-        Start-Sleep -Milliseconds 500
+        [System.Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 400
     }
 
+    Update-UpdateWindow "NetZero Mail has closed. Preparing a backup..." 10
     $stage = [string]$job.stage_dir
     $install = [string]$job.install_dir
     $backup = Join-Path $job.data_dir ("updates\backup-" + [string]$job.version)
@@ -164,7 +298,11 @@ try {
 
     if ([string]$job.mode -eq "source") {
         $names = @("main.py", "lan_sync.py", "updater.py", "storage_tools.py")
+        $fileIndex = 0
         foreach ($name in $names) {
+            $fileIndex++
+            $fileProgress = 15 + [Math]::Round(55 * $fileIndex / $names.Count)
+            Update-UpdateWindow "Installing $name ($fileIndex of $($names.Count))..." $fileProgress
             $source = Join-Path $stage $name
             if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Staged update is missing $name" }
             $target = Join-Path $install $name
@@ -181,28 +319,35 @@ try {
         if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Staged update does not contain NetZeroMail.exe" }
         $target = [string]$job.target_exe
         $temporary = $target + ".update-tmp"
+        Update-UpdateWindow "Copying the new NetZero Mail executable..." 25
         Copy-Item -LiteralPath $source -Destination $temporary -Force
         if (Test-Path -LiteralPath $target -PathType Leaf) {
+            Update-UpdateWindow "Saving the current executable for rollback..." 48
             $backupExe = Join-Path $backup ([IO.Path]::GetFileName($target))
             Copy-Item -LiteralPath $target -Destination $backupExe -Force
         }
+        Update-UpdateWindow "Replacing NetZero Mail with the verified update..." 70
         Move-Item -LiteralPath $temporary -Destination $target -Force
     }
     else { throw "Unknown installation mode: $($job.mode)" }
 
     $installComplete = $true
+    Update-UpdateWindow "The new application files are installed. Updating Windows shortcuts and version details..." 82
     Write-Log "Update $($job.version) installed and verified successfully."
     try {
+        Update-UpdateWindow "Cleaning up older NetZero Mail installation entries..." 86
         Remove-OlderNetZeroInstalls
     } catch {
         Write-Log ("Older-install cleanup was skipped: " + $_.Exception.Message)
     }
+    Update-UpdateWindow "Recording the installed version..." 91
     try {
         $statusFile = Join-Path $job.data_dir "updates\update-status.json"
         @{ version = [string]$job.version; installed = $true; installed_at = (Get-Date -Format o); restart = "pending" } |
             ConvertTo-Json | Set-Content -LiteralPath $statusFile -Encoding utf8
     } catch {}
     if ([bool]$job.restart) {
+        Update-UpdateWindow "Starting the updated NetZero Mail application..." 95
         $target = [string]$job.restart_target
         # ConvertFrom-Json may return $null for an empty JSON array. Do not
         # pass an empty/null -ArgumentList to Start-Process: PowerShell rejects it.
@@ -218,6 +363,7 @@ try {
                     Start-Process -FilePath $target -WorkingDirectory $install -ErrorAction Stop | Out-Null
                 }
                 Write-Log "Restarted NetZero Mail from $target."
+                Update-UpdateWindow "The updated application was launched. NetZero Mail will confirm its version when it opens." 99
                 try {
                     # Keep any startup-confirmation marker written by the new process.
                     $statusObject = Get-Content -LiteralPath $statusFile -Raw | ConvertFrom-Json
@@ -235,6 +381,9 @@ try {
     }
 }
 catch {
+    $script:UpdateFailed = $true
+    Update-UpdateWindow ("Update failed: " + $_.Exception.Message) 0
+    Write-Log ("ERROR: " + $_.Exception.ToString())
     Write-Log ("UPDATE FAILED BEFORE INSTALL COMPLETED: " + $_.Exception.Message)
     if (!$installComplete -and $backup -and (Test-Path -LiteralPath $backup -PathType Container)) {
         try {
@@ -256,6 +405,13 @@ catch {
         } catch { Write-Log ("Rollback also failed: " + $_.Exception.Message) }
     }
 }
+
+if ($script:UpdateFailed) {
+    Complete-UpdateWindow $false "The update failed. See the error details below and in apply.log."
+} else {
+    Complete-UpdateWindow $true "Update finished. The installation helper has completed."
+}
+Wait-ForUpdateWindowClose
 '''
 
 
