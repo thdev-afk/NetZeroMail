@@ -2156,7 +2156,7 @@ class NetZeroMailApp:
         version = self.updater.last_result.get("version", "the downloaded update")
         if messagebox.askyesno(
             "Install NetZero Mail Update",
-            f"Install NetZero Mail {version} now? The installer will start first, wait for the app to close, verify the update, and reopen NetZero Mail.",
+            f"Install NetZero Mail {version} now? NetZero Mail will close, then a separate installer window will show live progress and any errors while it installs and restarts the app.",
             parent=self.update_window or self.root,
         ):
             try:
