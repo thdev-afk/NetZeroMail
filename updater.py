@@ -30,7 +30,7 @@ GITHUB_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPOSITORY}/releases
 UPDATE_ASSET_NAME = "NetZeroMail_Update.zip"
 CHECKSUM_ASSET_NAME = UPDATE_ASSET_NAME + ".sha256"
 MAX_UPDATE_BYTES = 350 * 1024 * 1024
-ALLOWED_FILES = {"main.py", "lan_sync.py", "updater.py", "NetZeroMail.exe"}
+ALLOWED_FILES = {"main.py", "lan_sync.py", "updater.py", "storage_tools.py", "NetZeroMail.exe"}
 
 
 # The helper waits for the app process to exit, backs up the old code/exe,
@@ -475,7 +475,7 @@ class GitHubUpdater:
                     destination = temp_stage / member.name
                     with archive.open(info, "r") as source, destination.open("wb") as target:
                         shutil.copyfileobj(source, target)
-                required = {"main.py", "lan_sync.py", "updater.py", "update.json"}
+                required = {"main.py", "lan_sync.py", "updater.py", "storage_tools.py", "update.json"}
                 if not required.issubset(names):
                     raise RuntimeError("The update package is missing required NetZero Mail files.")
 
