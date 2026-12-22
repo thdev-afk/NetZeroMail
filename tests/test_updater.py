@@ -34,10 +34,27 @@ class VersionParsingTests(unittest.TestCase):
         self.assertIn("DisplayVersion", _APPLY_SCRIPT)
         self.assertIn("Start-Process", _APPLY_SCRIPT)
 
+    def test_apply_helper_shows_live_window_and_keeps_errors_visible(self):
+        self.assertIn("System.Windows.Forms", _APPLY_SCRIPT)
+        self.assertIn("function Initialize-UpdateWindow", _APPLY_SCRIPT)
+        self.assertIn("function Complete-UpdateWindow", _APPLY_SCRIPT)
+        self.assertIn("function Wait-ForUpdateWindowClose", _APPLY_SCRIPT)
+        self.assertIn("UPDATE INSTALLED, BUT RESTART FAILED", _APPLY_SCRIPT)
+        self.assertIn("apply.log", _APPLY_SCRIPT)
+
     def test_apply_helper_starts_exe_without_empty_argument_list(self):
         self.assertIn('if ($startArgs.Count -gt 0)', _APPLY_SCRIPT)
         self.assertIn('Start-Process -FilePath $target -WorkingDirectory $install', _APPLY_SCRIPT)
         self.assertIn('Keep any startup-confirmation marker', _APPLY_SCRIPT)
+
+    def test_helper_is_not_hidden_and_captures_startup_errors(self):
+        updater_source = (ROOT / "updater.py").read_text(encoding="utf-8")
+        schedule_section = updater_source.split("def schedule_install", 1)[1]
+        self.assertNotIn('"Hidden"', schedule_section)
+        self.assertIn('"RemoteSigned"', schedule_section)
+        self.assertIn("apply-helper-output.log", schedule_section)
+        self.assertIn("stderr=subprocess.STDOUT", schedule_section)
+        self.assertIn("status window will report installation progress", schedule_section)
 
     def test_release_url_requires_github_https(self):
         self.assertTrue(_safe_asset_url("https://github.com/example/project/releases/download/v1.0.0/app.zip"))
