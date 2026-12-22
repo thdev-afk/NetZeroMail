@@ -410,8 +410,12 @@ class GitHubUpdater:
 
         helper = self.updates_dir / "apply_update.ps1"
         helper.write_text(_APPLY_SCRIPT, encoding="utf-8")
+        self._log(f"Preparing visible restart for update {result.get('version')}.")
+        # Restart visibly after an update. The old --background argument hid
+        # the newly installed app in the tray, making a successful update look
+        # like the updater had simply closed NetZero Mail.
         restart_target = str(self.executable if self.frozen else Path(sys.executable).resolve())
-        restart_args = ["--background"] if self.frozen else [f'"{self.install_dir / "main.py"}"', "--background"]
+        restart_args = [] if self.frozen else [str(self.install_dir / "main.py")]
         job = {
             "parent_pid": int(parent_pid),
             "mode": mode,
