@@ -56,6 +56,17 @@ git push origin v1.8.1
 
 The tag-triggered Windows workflow compiles `NetZeroMail.exe`, builds `NetZeroMail-Setup.exe` with Inno Setup, creates the verified update ZIP, calculates SHA-256 checksums, and publishes all assets to the GitHub release. The manual installer defaults to a per-user installation under `%LOCALAPPDATA%\Programs\NetZero Mail`, adds a Start Menu shortcut, offers an optional desktop shortcut, and does not delete or overwrite the separate mailbox and settings data under `%APPDATA%\NetZeroMail`. Keep the tag version and `APP_VERSION` equal.
 
+## Keyboard shortcuts
+
+- **Ctrl+N** — Compose a new email.
+- **Ctrl+F** — Focus the current-folder search box.
+- **Ctrl+R** — Check mail now.
+- **Ctrl+1** — Inbox; **Ctrl+2** — Outbox; **Ctrl+3** — Sent; **Ctrl+4** — Deleted; **Ctrl+5** — Saved Archive.
+- **Delete** — Delete the selected email.
+- **Escape** — Clear all email checkboxes.
+
+Mailbox buttons show total message counts and unread counts when applicable.
+
 ## Development
 
 Python 3.12 is used for the Windows release build. Install dependencies and run from source:
