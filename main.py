@@ -2030,7 +2030,6 @@ class NetZeroMailApp:
             ("Contacts", self.open_contacts),
             ("LAN Sync", self.lan_settings),
             ("Updates", self.open_updates),
-            ("Storage", self.open_storage_status),
             ("Retry Outbox", lambda: self.process_outbox(force=True)),
             ("Delete", self.delete_selected),
             ("Restore", self.restore_selected),
@@ -2042,8 +2041,6 @@ class NetZeroMailApp:
             self.action_buttons.append(button)
             if label == "Updates":
                 self.updates_button = button
-            elif label == "Storage":
-                self.storage_button = button
 
         bulkbar = ttk.Frame(self.root, padding=(10, 0, 10, 6))
         bulkbar.pack(fill="x")
@@ -2088,6 +2085,9 @@ class NetZeroMailApp:
         )
         self.background_button.pack(side="right", padx=4)
         self.action_buttons.append(self.background_button)
+        self.storage_button = ttk.Button(filterbar, text="Storage", command=self.open_storage_status)
+        self.storage_button.pack(side="right", padx=4)
+        self.action_buttons.append(self.storage_button)
 
         self.account_button = ttk.Button(toolbar, text="Account", command=self.account_settings)
         self.account_button.pack(side="right", padx=3)
