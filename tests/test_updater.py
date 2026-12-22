@@ -37,7 +37,7 @@ class VersionParsingTests(unittest.TestCase):
     def test_apply_helper_starts_exe_without_empty_argument_list(self):
         self.assertIn('if ($startArgs.Count -gt 0)', _APPLY_SCRIPT)
         self.assertIn('Start-Process -FilePath $target -WorkingDirectory $install', _APPLY_SCRIPT)
-        self.assertIn('Preserve the one-time startup confirmation marker', _APPLY_SCRIPT)
+        self.assertIn('Keep any startup-confirmation marker', _APPLY_SCRIPT)
 
     def test_release_url_requires_github_https(self):
         self.assertTrue(_safe_asset_url("https://github.com/example/project/releases/download/v1.0.0/app.zip"))
