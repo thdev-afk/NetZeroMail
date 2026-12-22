@@ -63,6 +63,13 @@ Name: "{autoprograms}\NetZero Mail"; Filename: "{app}\NetZeroMail.exe"; WorkingD
 Name: "{autoprograms}\Uninstall NetZero Mail"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\NetZero Mail"; Filename: "{app}\NetZeroMail.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
+[Registry]
+; Keep one canonical install location so old shortcuts and updater restarts can
+; always find the currently installed EXE.
+Root: HKCU; Subkey: "Software\NetZeroMail"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\NetZeroMail"; ValueType: string; ValueName: "ExecutablePath"; ValueData: "{app}\NetZeroMail.exe"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\NetZeroMail"; ValueType: string; ValueName: "InstalledVersion"; ValueData: "{#AppVersion}"; Flags: uninsdeletevalue
+
 [Run]
 Filename: "{app}\NetZeroMail.exe"; Description: "Launch NetZero Mail"; Flags: postinstall nowait skipifsilent
 
@@ -70,16 +77,139 @@ Filename: "{app}\NetZeroMail.exe"; Description: "Launch NetZero Mail"; Flags: po
 var
   DataSafetyPage: TOutputMsgWizardPage;
 
-procedure InitializeWizard;
+function GetUninstallerExecutable(const UninstallCommand: string): string;
+var
+  Value: string;
+  QuotePosition: Integer;
 begin
-  DataSafetyPage := CreateOutputMsgPage(
-    wpWelcome,
-    'Your existing mail and settings are safe',
-    'This installer updates the NetZero Mail program only.',
-    'Your mailbox, contacts, account settings, saved credentials, LAN pairing key, and update history stay in your separate Windows application-data folder.' + #13#10 + #13#10 +
-    'The installer does not move or delete that data when installing, upgrading, or uninstalling NetZero Mail.' + #13#10 + #13#10 +
-    'Close NetZero Mail before continuing. Setup will detect an open app and ask you to close it rather than force-closing it.'
-  );
+  Value := Trim(UninstallCommand);
+  Result := '';
+  if Value = '' then
+    Exit;
+
+  if Copy(Value, 1, 1) = '"' then
+  begin
+    Delete(Value, 1, 1);
+    QuotePosition := Pos('"', Value);
+    if QuotePosition > 0 then
+      Result := Copy(Value, 1, QuotePosition - 1);
+  end
+  else
+  begin
+    QuotePosition := Pos(' ', Value);
+    if QuotePosition > 0 then
+      Result := Copy(Value, 1, QuotePosition - 1)
+    else
+      Result := Value;
+  end;
+end;
+
+procedure CleanupLegacyEntries;
+var
+  Names: TArrayOfString;
+  I: Integer;
+  KeyName: string;
+  DisplayName: string;
+  Publisher: string;
+  UninstallCommand: string;
+  UninstallerExe: string;
+  CurrentUninstaller: string;
+  CurrentDirectory: string;
+  ExitCode: Integer;
+begin
+  CurrentDirectory := AddBackslash(ExpandConstant('{app}'));
+  CurrentUninstaller := ExpandConstant('{uninstallexe}');
+
+  if not RegGetSubkeyNames(
+    HKEY_CURRENT_USER,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall',
+    Names) then
+    Exit;
+
+  for I := 0 to GetArrayLength(Names) - 1 do
+  begin
+    KeyName := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + Names[I];
+    DisplayName := '';
+    Publisher := '';
+    UninstallCommand := '';
+
+    if RegQueryStringValue(HKEY_CURRENT_USER, KeyName, 'DisplayName', DisplayName) and
+       RegQueryStringValue(HKEY_CURRENT_USER, KeyName, 'Publisher', Publisher) and
+       (CompareText(DisplayName, 'NetZero Mail') = 0) and
+       (CompareText(Publisher, 'thdev-afk') = 0) then
+    begin
+      if RegQueryStringValue(HKEY_CURRENT_USER, KeyName, 'UninstallString', UninstallCommand) then
+        UninstallerExe := GetUninstallerExecutable(UninstallCommand)
+      else
+        UninstallerExe := '';
+
+      // Never run the uninstaller belonging to this installation.
+      if (UninstallerExe <> '') and
+         (CompareText(UninstallerExe, CurrentUninstaller) = 0) then
+        Continue;
+
+      if UninstallerExe = '' then
+      begin
+        Log('Removing orphaned NetZero Mail uninstall registration: ' + KeyName);
+        RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, KeyName);
+      end
+      else if CompareText(
+        AddBackslash(ExtractFileDir(UninstallerExe)),
+        CurrentDirectory) = 0 then
+      begin
+        // A second registration in the active folder must not uninstall the
+        // files that are about to be refreshed.
+        Log('Removing duplicate NetZero Mail registration in current folder: ' + KeyName);
+        RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, KeyName);
+      end
+      else if FileExists(UninstallerExe) then
+      begin
+        Log('Uninstalling older NetZero Mail installation: ' + UninstallerExe);
+        if Exec(
+          UninstallerExe,
+          '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART',
+          ExtractFileDir(UninstallerExe),
+          SW_HIDE,
+          ewWaitUntilTerminated,
+          ExitCode) then
+        begin
+          Log('Older NetZero Mail uninstaller exited with code ' + IntToStr(ExitCode));
+        end
+        else
+        begin
+          Log('Could not run older NetZero Mail uninstaller; leaving its registration intact.');
+        end;
+      end
+      else
+      begin
+        Log('Removing orphaned NetZero Mail registration with missing uninstaller: ' + KeyName);
+        RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, KeyName);
+      end;
+    end;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  // Run before the new files and shortcuts are copied.
+  if CurStep = ssInstall then
+    CleanupLegacyEntries;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  RegisteredPath: string;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    if RegQueryStringValue(HKEY_CURRENT_USER, 'Software\NetZeroMail', 'ExecutablePath', RegisteredPath) and
+       (CompareText(RegisteredPath, ExpandConstant('{app}\NetZeroMail.exe')) = 0) then
+    begin
+      RegDeleteValue(HKEY_CURRENT_USER, 'Software\NetZeroMail', 'ExecutablePath');
+      RegDeleteValue(HKEY_CURRENT_USER, 'Software\NetZeroMail', 'InstallDir');
+      RegDeleteValue(HKEY_CURRENT_USER, 'Software\NetZeroMail', 'InstalledVersion');
+    end;
+  end;
 end;
 
 // No [UninstallDelete] section: never remove the user's application-data directory.
