@@ -38,9 +38,9 @@ The GitHub connector available to this session can manage files and existing rep
 
 ### Manual Windows installation
 
-Every GitHub release includes `NetZeroMail-Setup.exe` and `NetZeroMail-Setup.exe.sha256`. Download and run the setup file to install NetZero Mail without Python or a separate dependency setup. The installer is per-user by default (no administrator account required), installs under `%LOCALAPPDATA%\Programs\NetZero Mail`, adds a Start Menu shortcut, and offers an optional desktop shortcut. You can choose another install folder.
+Every GitHub release includes [`NetZeroMail-Setup.exe`](https://github.com/thdev-afk/NetZeroMail/releases/latest/download/NetZeroMail-Setup.exe) and its `NetZeroMail-Setup.exe.sha256` checksum. Download and run the setup file to install NetZero Mail without Python or a separate dependency setup. The installer is per-user by default (no administrator account required), installs under `%LOCALAPPDATA%\Programs\NetZero Mail`, adds a Start Menu shortcut, and offers an optional desktop shortcut. You can choose another install folder.
 
-The installer only manages application program files and shortcuts. It does not delete, move, or replace `%APPDATA%\NetZeroMail`, which holds mail, contacts, account settings, saved credentials, LAN pairing information, and update state. Uninstalling the application also leaves that data folder intact.
+The installer displays a data-preservation information page, detects the app's existing Windows mutex before install or uninstall, and avoids force-closing the running app. It uses a separate mutex to prevent two setup processes from running together. It only manages program files and shortcuts. It does not delete, move, or replace `%APPDATA%\NetZeroMail`, which holds mail, contacts, account settings, saved credentials, LAN pairing information, and update state. Uninstalling the application also leaves that data folder intact.
 
 ### Publishing future versions
 
