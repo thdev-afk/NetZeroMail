@@ -32,6 +32,20 @@ class ManualInstallerManifestTests(unittest.TestCase):
         self.assertNotIn("%APPDATA%", active_lines.upper())
         self.assertIn("Your existing mail and settings are safe", self.script)
 
+    def test_setup_registers_canonical_install_and_cleans_legacy_entries(self):
+        self.assertIn('ValueName: "ExecutablePath"', self.script)
+        self.assertIn('ValueName: "UninstallerPath"', self.script)
+        self.assertIn("procedure CleanupLegacyEntries", self.script)
+        self.assertIn("RegDeleteKeyIncludingSubkeys", self.script)
+        self.assertIn("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART", self.script)
+
+    def test_legacy_launches_redirect_to_the_canonical_executable(self):
+        main_source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("def get_registered_install_executable()", main_source)
+        self.assertIn("def redirect_legacy_install_launch()", main_source)
+        self.assertIn("if redirect_legacy_install_launch():", main_source)
+        self.assertIn('QueryValueEx(key, "ExecutablePath")', main_source)
+
     def test_versioned_shortcuts_and_publisher_metadata_exist(self):
         self.assertIn('Name: "{autoprograms}\\NetZero Mail"', self.script)
         self.assertIn('Name: "{autoprograms}\\Uninstall NetZero Mail"', self.script)
