@@ -1,4 +1,5 @@
 import unittest
+import updater
 from pathlib import Path
 from unittest import mock
 
@@ -63,6 +64,14 @@ class VersionParsingTests(unittest.TestCase):
         self.assertTrue(_safe_asset_url("https://github.com/example/project/releases/download/v1.0.0/app.zip"))
         self.assertFalse(_safe_asset_url("http://github.com/example/project/app.zip"))
         self.assertFalse(_safe_asset_url("https://evilgithub.com/example/project/app.zip"))
+
+    def test_schedule_install_has_time_module_for_helper_ready_polling(self):
+        # schedule_install polls the helper's ready file before allowing the
+        # main window to close. A missing import leaves the helper orphaned.
+        self.assertTrue(callable(updater.time.sleep))
+        source = (ROOT / "updater.py").read_text(encoding="utf-8")
+        schedule_section = source.split("def schedule_install", 1)[1]
+        self.assertIn("time.sleep(0.2)", schedule_section)
 
 
 class DownloadProgressTests(unittest.TestCase):
