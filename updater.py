@@ -77,31 +77,31 @@ function Initialize-UpdateWindow {
         $form = New-Object System.Windows.Forms.Form
         $form.Text = "NetZero Mail Update"
         $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
-        $form.ClientSize = New-Object System.Drawing.Size(650, 440)
-        $form.MinimumSize = New-Object System.Drawing.Size(600, 400)
+        $form.ClientSize = [System.Drawing.Size]::new(650, 440)
+        $form.MinimumSize = [System.Drawing.Size]::new(600, 400)
         $form.ShowInTaskbar = $true
-        $form.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+        $form.Font = [System.Drawing.Font]::new("Segoe UI", 9)
 
         $heading = New-Object System.Windows.Forms.Label
         $heading.Text = "NetZero Mail is installing an update"
-        $heading.Font = New-Object System.Drawing.Font("Segoe UI", 13, [System.Drawing.FontStyle]::Bold)
-        $heading.Location = New-Object System.Drawing.Point(16, 14)
-        $heading.Size = New-Object System.Drawing.Size(610, 28)
+        $heading.Font = [System.Drawing.Font]::new("Segoe UI", 13, [System.Drawing.FontStyle]::Bold)
+        $heading.Location = [System.Drawing.Point]::new(16, 14)
+        $heading.Size = [System.Drawing.Size]::new(610, 28)
 
         $status = New-Object System.Windows.Forms.Label
         $status.Text = "Starting update helper..."
-        $status.Location = New-Object System.Drawing.Point(18, 54)
-        $status.Size = New-Object System.Drawing.Size(610, 38)
+        $status.Location = [System.Drawing.Point]::new(18, 54)
+        $status.Size = [System.Drawing.Size]::new(610, 38)
 
         $progress = New-Object System.Windows.Forms.ProgressBar
-        $progress.Location = New-Object System.Drawing.Point(18, 98)
-        $progress.Size = New-Object System.Drawing.Size(610, 22)
+        $progress.Location = [System.Drawing.Point]::new(18, 98)
+        $progress.Size = [System.Drawing.Size]::new(610, 22)
         $progress.Style = [System.Windows.Forms.ProgressBarStyle]::Marquee
         $progress.MarqueeAnimationSpeed = 24
 
         $log = New-Object System.Windows.Forms.TextBox
-        $log.Location = New-Object System.Drawing.Point(18, 132)
-        $log.Size = New-Object System.Drawing.Size(610, 250)
+        $log.Location = [System.Drawing.Point]::new(18, 132)
+        $log.Size = [System.Drawing.Size]::new(610, 250)
         $log.Multiline = $true
         $log.ReadOnly = $true
         $log.ScrollBars = [System.Windows.Forms.ScrollBars]::Vertical
@@ -110,8 +110,8 @@ function Initialize-UpdateWindow {
 
         $close = New-Object System.Windows.Forms.Button
         $close.Text = "Close"
-        $close.Location = New-Object System.Drawing.Point(528, 394)
-        $close.Size = New-Object System.Drawing.Size(100, 30)
+        $close.Location = [System.Drawing.Point]::new(528, 394)
+        $close.Size = [System.Drawing.Size]::new(100, 30)
         $close.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right
         $close.Enabled = $false
         $close.Add_Click({ $script:UpdateForm.Close() })
@@ -279,7 +279,14 @@ function Remove-OlderNetZeroInstalls {
 try {
     $job = Get-Content -LiteralPath $JobFile -Raw | ConvertFrom-Json
     $logFile = Join-Path $job.data_dir "updates\apply.log"
+    $readyFile = Join-Path $job.data_dir "updates\apply-window-ready.json"
     Initialize-UpdateWindow
+    @{
+        process_id = $PID
+        version = [string]$job.version
+        window_available = [bool]$script:UpdateWindowAvailable
+        started_at = (Get-Date -Format o)
+    } | ConvertTo-Json | Set-Content -LiteralPath $readyFile -Encoding utf8
     Update-UpdateWindow "Preparing NetZero Mail $($job.version) update..." 3
     Write-Log "Update helper started for version $($job.version)."
     Write-Log "A visible installation status window is active."
