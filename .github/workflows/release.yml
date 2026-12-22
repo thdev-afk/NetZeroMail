@@ -78,9 +78,25 @@ jobs:
           Compress-Archive -Path (Join-Path $bundle '*') -DestinationPath NetZeroMail_Update.zip -Force
           $hash = (Get-FileHash NetZeroMail_Update.zip -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -NoNewline -Encoding ascii NetZeroMail_Update.zip.sha256 $hash
-      - name: Publish GitHub release
+      - name: Publish GitHub release (create or update)
         env:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh release create $env:GITHUB_REF_NAME NetZeroMail_Update.zip NetZeroMail_Update.zip.sha256 dist\NetZeroMail.exe release_output\NetZeroMail-Setup.exe release_output\NetZeroMail-Setup.exe.sha256 --title "NetZero Mail $env:GITHUB_REF_NAME" --notes "Windows release. Download NetZeroMail-Setup.exe for a normal manual installation, or use NetZeroMail_Update.zip for in-app verified updates." --latest
+          $tag = $env:GITHUB_REF_NAME
+          $assets = @(
+            'NetZeroMail_Update.zip',
+            'NetZeroMail_Update.zip.sha256',
+            'dist\NetZeroMail.exe',
+            'release_output\NetZeroMail-Setup.exe',
+            'release_output\NetZeroMail-Setup.exe.sha256'
+          )
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'Could not upload assets to the existing release.' }
+            gh release edit $tag --title "NetZero Mail $tag" --notes "Windows release. Download NetZeroMail-Setup.exe for a normal manual installation, or use NetZeroMail_Update.zip for in-app verified updates." --latest
+          } else {
+            gh release create $tag @assets --title "NetZero Mail $tag" --notes "Windows release. Download NetZeroMail-Setup.exe for a normal manual installation, or use NetZeroMail_Update.zip for in-app verified updates." --latest
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub release publishing failed.' }
