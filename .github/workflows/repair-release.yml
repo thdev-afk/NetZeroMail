@@ -64,7 +64,7 @@ jobs:
           $version = $env:RELEASE_TAG -replace '^v', ''
           $bundle = Join-Path $PWD 'release_bundle'
           New-Item -ItemType Directory -Force -Path $bundle | Out-Null
-          Copy-Item main.py, lan_sync.py, updater.py -Destination $bundle
+          Copy-Item main.py, lan_sync.py, updater.py, storage_tools.py -Destination $bundle
           Copy-Item dist\NetZeroMail.exe -Destination $bundle
           @{ version = $version; product = 'NetZero Mail'; update_format = 1 } | ConvertTo-Json | Set-Content -Encoding ascii (Join-Path $bundle 'update.json')
           Compress-Archive -Path (Join-Path $bundle '*') -DestinationPath NetZeroMail_Update.zip -Force
