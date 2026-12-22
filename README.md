@@ -8,7 +8,7 @@ The app now checks the public GitHub Releases feed for stable updates every six 
 
 Updates do not overwrite the mailbox data directory. Existing email, contacts, account settings, saved credentials, and LAN pairing keys remain in `%APPDATA%\NetZeroMail` and are not part of the release package. When an update is staged, choose **Updates → Install Update** to restart and install it. If you do not install immediately, the staged update is installed the next time you fully exit NetZero Mail. Closing the main window only minimizes to the tray; use the tray menu's **Exit** action to install a staged update.
 
-The installer helper waits for the app to exit, saves a backup of the prior source files or executable, installs only the expected application files, and restarts NetZero Mail. Update logs are written to `%APPDATA%\NetZeroMail\updates\update.log` and `apply.log`.
+The installer helper waits for the app to exit, saves a backup of the prior source files or executable, installs only the expected application files, and restarts NetZero Mail. Update logs are written to `%APPDATA%\NetZeroMail\updates\update.log` and `apply.log`. In EXE installations, the updater uses the canonical executable path recorded by setup, redirects stale shortcuts to that copy, removes older per-user NetZero Mail installations when possible, and updates the Installed Apps version entry. Mailbox data and settings are never part of this cleanup.
 
 ## GitHub repository and first release
 
@@ -40,7 +40,7 @@ The GitHub connector available to this session can manage files and existing rep
 
 Every GitHub release includes [`NetZeroMail-Setup.exe`](https://github.com/thdev-afk/NetZeroMail/releases/latest/download/NetZeroMail-Setup.exe) and its `NetZeroMail-Setup.exe.sha256` checksum. Download and run the setup file to install NetZero Mail without Python or a separate dependency setup. The installer is per-user by default (no administrator account required), installs under `%LOCALAPPDATA%\Programs\NetZero Mail`, adds a Start Menu shortcut, and offers an optional desktop shortcut. You can choose another install folder.
 
-The installer displays a data-preservation information page, detects the app's existing Windows mutex before install or uninstall, and avoids force-closing the running app. It uses a separate mutex to prevent two setup processes from running together. It only manages program files and shortcuts. It does not delete, move, or replace `%APPDATA%\NetZeroMail`, which holds mail, contacts, account settings, saved credentials, LAN pairing information, and update state. Uninstalling the application also leaves that data folder intact.
+The installer displays a data-preservation information page, detects the app's existing Windows mutex before install or uninstall, and avoids force-closing the running app. It uses a separate mutex to prevent two setup processes from running together. It only manages program files and shortcuts. It does not delete, move, or replace `%APPDATA%\NetZeroMail`, which holds mail, contacts, account settings, saved credentials, LAN pairing information, and update state. Uninstalling the application also leaves that data folder intact. During an upgrade it also checks for duplicate older per-user NetZero Mail uninstall entries, quietly removes obsolete installs when possible, and records the current executable path so old shortcuts forward to the current version.
 
 ### Publishing future versions
 
