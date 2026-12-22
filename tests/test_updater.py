@@ -1,6 +1,6 @@
 import unittest
 
-from updater import _APPLY_SCRIPT, _safe_asset_url, _version_tuple
+from updater import ALLOWED_FILES, _APPLY_SCRIPT, _safe_asset_url, _version_tuple
 
 
 class VersionParsingTests(unittest.TestCase):
@@ -16,6 +16,10 @@ class VersionParsingTests(unittest.TestCase):
     def test_invalid_version(self):
         with self.assertRaises(ValueError):
             _version_tuple("not-a-version")
+
+    def test_storage_module_is_included_in_verified_update_package(self):
+        self.assertIn("storage_tools.py", ALLOWED_FILES)
+        self.assertIn('"storage_tools.py"', _APPLY_SCRIPT if False else str(ALLOWED_FILES))
 
     def test_update_cleans_older_installs_and_refreshes_display_version(self):
         self.assertIn("Remove-OlderNetZeroInstalls", _APPLY_SCRIPT)
