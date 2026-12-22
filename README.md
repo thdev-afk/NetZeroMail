@@ -2,6 +2,12 @@
 
 NetZero Mail is a Windows desktop POP3/SMTP client with local mail storage and encrypted LAN synchronization.
 
+## Storage monitoring and cleanup
+
+NetZero Mail checks the free space on the drive containing its program and the drive containing its mail data every five minutes. When space becomes low, it first tries to reclaim space from regenerable email-render caches, abandoned updater downloads and staging folders, older update rollback copies (while retaining the newest rollback copy), and oversized application logs. The **Storage** button shows the current drive-space report and lets you run the same safe cleanup manually. The app also continues its separate idle email-compression pass.
+
+Storage cleanup never deletes stored email, drafts, contacts, account settings, saved credentials, LAN pairing information, or exported attachments. If available space remains low after safe cleanup, NetZero Mail reports that additional space must be freed in Windows or by moving other files.
+
 ## Version 1.8.0: background updates
 
 The app now checks the public GitHub Releases feed for stable updates every six hours. It downloads a release package in a background thread, verifies the package SHA-256 checksum, validates the ZIP contents, and stages the files under `%APPDATA%\NetZeroMail\updates`.
