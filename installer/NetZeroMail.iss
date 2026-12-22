@@ -69,6 +69,7 @@ Name: "{autodesktop}\NetZero Mail"; Filename: "{app}\NetZeroMail.exe"; WorkingDi
 Root: HKCU; Subkey: "Software\NetZeroMail"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\NetZeroMail"; ValueType: string; ValueName: "ExecutablePath"; ValueData: "{app}\NetZeroMail.exe"; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\NetZeroMail"; ValueType: string; ValueName: "InstalledVersion"; ValueData: "{#AppVersion}"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\\NetZeroMail"; ValueType: string; ValueName: "UninstallerPath"; ValueData: "{uninstallexe}"; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\NetZeroMail.exe"; Description: "Launch NetZero Mail"; Flags: postinstall nowait skipifsilent
@@ -208,6 +209,7 @@ begin
       RegDeleteValue(HKEY_CURRENT_USER, 'Software\NetZeroMail', 'ExecutablePath');
       RegDeleteValue(HKEY_CURRENT_USER, 'Software\NetZeroMail', 'InstallDir');
       RegDeleteValue(HKEY_CURRENT_USER, 'Software\NetZeroMail', 'InstalledVersion');
+      RegDeleteValue(HKEY_CURRENT_USER, 'Software\\NetZeroMail', 'UninstallerPath');
     end;
   end;
 end;
