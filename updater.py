@@ -219,8 +219,14 @@ try {
                 }
                 Write-Log "Restarted NetZero Mail from $target."
                 try {
-                    @{ version = [string]$job.version; installed = $true; installed_at = (Get-Date -Format o); restart = "started" } |
-                        ConvertTo-Json | Set-Content -LiteralPath $statusFile -Encoding utf8
+                    # Keep any startup-confirmation marker written by the new process.
+                    $statusObject = Get-Content -LiteralPath $statusFile -Raw | ConvertFrom-Json
+                    if ($null -eq $statusObject) { $statusObject = New-Object PSObject }
+                    $statusObject | Add-Member -NotePropertyName version -NotePropertyValue ([string]$job.version) -Force
+                    $statusObject | Add-Member -NotePropertyName installed -NotePropertyValue $true -Force
+                    $statusObject | Add-Member -NotePropertyName installed_at -NotePropertyValue (Get-Date -Format o) -Force
+                    $statusObject | Add-Member -NotePropertyName restart -NotePropertyValue "started" -Force
+                    $statusObject | ConvertTo-Json | Set-Content -LiteralPath $statusFile -Encoding utf8
                 } catch {}
             } else { throw "Restart target was not found: $target" }
         } catch {
@@ -282,6 +288,7 @@ class GitHubUpdater:
         frozen: bool = False,
         executable: Optional[Path] = None,
         on_result: Optional[Callable[[dict], None]] = None,
+        on_progress: Optional[Callable[[dict], None]] = None,
     ):
         self.current_version = str(current_version)
         self.data_dir = Path(data_dir).resolve()
@@ -289,6 +296,7 @@ class GitHubUpdater:
         self.frozen = bool(frozen)
         self.executable = Path(executable).resolve() if executable else None
         self.on_result = on_result
+        self.on_progress = on_progress
         self.updates_dir = self.data_dir / "updates"
         self.staged_root = self.updates_dir / "staged"
         self.log_file = self.updates_dir / "update.log"
@@ -315,12 +323,38 @@ class GitHubUpdater:
             self.updates_dir.mkdir(parents=True, exist_ok=True)
             with self.log_file.open("a", encoding="utf-8") as handle:
                 from datetime import datetime, timezone
-                handle.write(f"{datetime.now(timezone.utc).isoformat()} {message}\n")
+                handle.write(f"{datetime.now(timezone.utc).isoformat()} {message}\\n")
         except OSError:
             pass
 
+    def _emit_progress(self, phase: str, status: str, percent=None, **details) -> None:
+        callback = self.on_progress
+        if callback is None:
+            return
+        value = {"phase": str(phase), "status": str(status), "percent": percent}
+        value.update(details)
+        if percent is not None:
+            try:
+                value["percent"] = max(0.0, min(100.0, float(percent)))
+            except (TypeError, ValueError):
+                value["percent"] = None
+        try:
+            callback(value)
+        except Exception:
+            pass
+
     @staticmethod
-    def _request_bytes(url: str, max_bytes: int = MAX_UPDATE_BYTES) -> bytes:
+    def _request_bytes(
+        url: str,
+        max_bytes: int = MAX_UPDATE_BYTES,
+        progress_callback: Optional[Callable[[dict], None]] = None,
+        progress_phase: str = "download",
+        progress_status: str = "Downloading update package...",
+        progress_start: float = 0.0,
+        progress_end: float = 100.0,
+        expected_size: Optional[int] = None,
+    ) -> bytes:
+        """Download a bounded HTTPS asset in chunks and report real byte progress."""
         if not _safe_asset_url(url):
             raise ValueError("GitHub returned an unexpected update download URL.")
         request = urllib.request.Request(
@@ -330,14 +364,75 @@ class GitHubUpdater:
                 "Accept": "application/octet-stream, application/vnd.github+json",
             },
         )
+        chunks = []
+        downloaded = 0
         with urllib.request.urlopen(request, timeout=45) as response:
             final_url = response.geturl()
             if not _safe_asset_url(final_url):
                 raise ValueError("Update download redirected to an unexpected host.")
-            data = response.read(max_bytes + 1)
-        if len(data) > max_bytes:
-            raise ValueError("The update package is larger than the allowed download size.")
-        return data
+            total = 0
+            try:
+                total = int(response.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError, AttributeError):
+                total = 0
+            if total <= 0 and expected_size:
+                try:
+                    total = int(expected_size)
+                except (TypeError, ValueError):
+                    total = 0
+            if total > max_bytes:
+                raise ValueError("The update package is larger than the allowed download size.")
+
+            if progress_callback:
+                try:
+                    progress_callback({
+                        "phase": progress_phase,
+                        "status": progress_status,
+                        "percent": float(progress_start) if total > 0 else None,
+                        "downloaded_bytes": 0,
+                        "total_bytes": total,
+                    })
+                except Exception:
+                    pass
+
+            while True:
+                chunk = response.read(64 * 1024)
+                if not chunk:
+                    break
+                downloaded += len(chunk)
+                if downloaded > max_bytes:
+                    raise ValueError("The update package is larger than the allowed download size.")
+                chunks.append(chunk)
+                if progress_callback:
+                    percent = None
+                    if total > 0:
+                        fraction = min(1.0, downloaded / total)
+                        percent = float(progress_start) + (
+                            float(progress_end) - float(progress_start)
+                        ) * fraction
+                    try:
+                        progress_callback({
+                            "phase": progress_phase,
+                            "status": progress_status,
+                            "percent": percent,
+                            "downloaded_bytes": downloaded,
+                            "total_bytes": total,
+                        })
+                    except Exception:
+                        pass
+
+        if progress_callback:
+            try:
+                progress_callback({
+                    "phase": progress_phase,
+                    "status": progress_status,
+                    "percent": float(progress_end),
+                    "downloaded_bytes": downloaded,
+                    "total_bytes": total or downloaded,
+                })
+            except Exception:
+                pass
+        return b"".join(chunks)
 
     @staticmethod
     def _request_json(url: str) -> dict:
@@ -407,6 +502,12 @@ class GitHubUpdater:
         finally:
             with self._lock:
                 self._checking = False
+        if result.get("ready"):
+            self._emit_progress("ready", result.get("status", "Update download complete."), 100)
+        elif result.get("error"):
+            self._emit_progress("error", result.get("status", "Update check failed."), None)
+        else:
+            self._emit_progress("complete", result.get("status", "Update check complete."), 100)
         # A temporary network/API failure must not discard an already staged
         # and verified update. Keep it installable until the user applies it.
         prior = self._last_result
@@ -428,6 +529,7 @@ class GitHubUpdater:
 
     def _check_and_stage(self) -> dict:
         self._log("Checking GitHub for updates.")
+        self._emit_progress("checking", "Checking GitHub for the latest stable release...", None)
         release = self._request_json(GITHUB_RELEASE_API)
         if release.get("draft") or release.get("prerelease"):
             return {"ready": False, "status": "No stable update is currently published."}
@@ -438,7 +540,11 @@ class GitHubUpdater:
             raise RuntimeError("The latest stable release tag is not a valid three-part version.")
         latest_version = tag_match.group(1)
         if _version_tuple(latest_version) <= _version_tuple(self.current_version):
-            return {"ready": False, "status": f"NetZero Mail {self.current_version} is up to date.", "version": self.current_version}
+            status = f"NetZero Mail {self.current_version} is up to date."
+            self._emit_progress("complete", status, 100)
+            return {"ready": False, "status": status, "version": self.current_version}
+
+        self._emit_progress("preparing", f"NetZero Mail {latest_version} is available. Preparing its download...", 2)
 
         assets = release.get("assets") or []
         by_name = {str(asset.get("name", "")): asset for asset in assets if isinstance(asset, dict)}
@@ -451,12 +557,44 @@ class GitHubUpdater:
         if not _safe_asset_url(update_url) or not _safe_asset_url(checksum_url):
             raise RuntimeError("GitHub supplied an invalid release asset URL.")
 
-        archive_bytes = self._request_bytes(update_url)
-        checksum_bytes = self._request_bytes(checksum_url, max_bytes=4096)
+        def archive_progress(event):
+            self._emit_progress(
+                "downloading",
+                f"Downloading NetZero Mail {latest_version} update...",
+                event.get("percent"),
+                downloaded_bytes=event.get("downloaded_bytes", 0),
+                total_bytes=event.get("total_bytes", 0),
+            )
+
+        archive_bytes = self._request_bytes(
+            update_url,
+            progress_callback=archive_progress,
+            progress_phase="downloading",
+            progress_status=f"Downloading NetZero Mail {latest_version} update...",
+            progress_start=3,
+            progress_end=82,
+            expected_size=update_asset.get("size"),
+        )
+        self._emit_progress("verifying", "Download finished. Downloading checksum and verifying file integrity...", 84)
+        checksum_bytes = self._request_bytes(
+            checksum_url,
+            max_bytes=4096,
+            progress_callback=lambda event: self._emit_progress(
+                "verifying", "Verifying update package checksum...",
+                event.get("percent"), downloaded_bytes=event.get("downloaded_bytes", 0),
+                total_bytes=event.get("total_bytes", 0),
+            ),
+            progress_phase="verifying",
+            progress_status="Verifying update package checksum...",
+            progress_start=84,
+            progress_end=86,
+            expected_size=checksum_asset.get("size"),
+        )
         checksum_text = checksum_bytes.decode("ascii", errors="strict").strip().split()[0].lower()
         actual_hash = hashlib.sha256(archive_bytes).hexdigest()
         if not re.fullmatch(r"[0-9a-f]{64}", checksum_text) or actual_hash != checksum_text:
             raise RuntimeError("The update ZIP failed SHA-256 verification and was not installed.")
+        self._emit_progress("extracting", "Checksum verified. Preparing update files...", 88)
 
         temporary_zip = self.updates_dir / f"download-{latest_version}.zip.part"
         temporary_zip.write_bytes(archive_bytes)
@@ -472,9 +610,8 @@ class GitHubUpdater:
                 if bad_member:
                     raise RuntimeError(f"The update ZIP is damaged at {bad_member}.")
                 names = set()
-                for info in archive.infolist():
-                    if info.is_dir():
-                        continue
+                extractable = [info for info in archive.infolist() if not info.is_dir()]
+                for index, info in enumerate(extractable, start=1):
                     member = PurePosixPath(info.filename)
                     if member.is_absolute() or ".." in member.parts or len(member.parts) != 1:
                         raise RuntimeError("The update ZIP contains an unsafe file path.")
@@ -484,6 +621,11 @@ class GitHubUpdater:
                     destination = temp_stage / member.name
                     with archive.open(info, "r") as source, destination.open("wb") as target:
                         shutil.copyfileobj(source, target)
+                    self._emit_progress(
+                        "extracting",
+                        f"Preparing update files ({index} of {len(extractable)})...",
+                        88 + (8.0 * index / max(1, len(extractable))),
+                    )
                 required = {"main.py", "lan_sync.py", "updater.py", "storage_tools.py", "update.json"}
                 if not required.issubset(names):
                     raise RuntimeError("The update package is missing required NetZero Mail files.")
@@ -515,9 +657,11 @@ class GitHubUpdater:
             pending_temp = self.updates_dir / "pending.json.tmp"
             pending_temp.write_text(json.dumps(pending, indent=2), encoding="utf-8")
             os.replace(pending_temp, self.updates_dir / "pending.json")
+            status = f"NetZero Mail {latest_version} downloaded, verified, and ready to install."
+            self._emit_progress("ready", status, 100)
             return {
                 "ready": True,
-                "status": f"NetZero Mail {latest_version} downloaded and ready to install.",
+                "status": status,
                 "version": latest_version,
                 "stage_dir": str(final_stage),
                 "release_url": str(release.get("html_url", "")),
