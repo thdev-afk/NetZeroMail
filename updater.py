@@ -204,10 +204,19 @@ try {
     } catch {}
     if ([bool]$job.restart) {
         $target = [string]$job.restart_target
-        $startArgs = @($job.restart_args)
+        # ConvertFrom-Json may return $null for an empty JSON array. Do not
+        # pass an empty/null -ArgumentList to Start-Process: PowerShell rejects it.
+        $startArgs = @()
+        if ($null -ne $job.restart_args) {
+            $startArgs = @($job.restart_args | Where-Object { $null -ne $_ -and [string]$_ -ne "" })
+        }
         try {
             if (Test-Path -LiteralPath $target -PathType Leaf) {
-                Start-Process -FilePath $target -ArgumentList $startArgs -WorkingDirectory $install -ErrorAction Stop | Out-Null
+                if ($startArgs.Count -gt 0) {
+                    Start-Process -FilePath $target -ArgumentList $startArgs -WorkingDirectory $install -ErrorAction Stop | Out-Null
+                } else {
+                    Start-Process -FilePath $target -WorkingDirectory $install -ErrorAction Stop | Out-Null
+                }
                 Write-Log "Restarted NetZero Mail from $target."
                 try {
                     @{ version = [string]$job.version; installed = $true; installed_at = (Get-Date -Format o); restart = "started" } |
