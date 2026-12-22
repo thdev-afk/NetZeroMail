@@ -82,4 +82,4 @@ begin
   );
 end;
 
-; No [UninstallDelete] section: never remove the user's application-data directory.
+// No [UninstallDelete] section: never remove the user's application-data directory.
