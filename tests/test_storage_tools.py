@@ -52,6 +52,8 @@ class SafeStorageCleanupTests(unittest.TestCase):
             pending_stage = staged / "v1.8.6"
             (pending_stage / "main.py").write_text("pending update", encoding="utf-8")
             (staged / "v1.8.5" / "main.py").write_text("old stage", encoding="utf-8")
+            old_stage_time = time.time() - 8 * 86400
+            os.utime(staged / "v1.8.5", (old_stage_time, old_stage_time))
             (updates / "pending.json").write_text(
                 json.dumps({"stage_dir": str(pending_stage)}), encoding="utf-8"
             )
