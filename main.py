@@ -1922,10 +1922,14 @@ class NetZeroMailApp:
         percent = progress.get("percent")
         self.update_status_text = status
         self.update_progress_phase = phase
-        try:
-            self.update_progress_value = None if percent is None else max(0.0, min(100.0, float(percent)))
-        except (TypeError, ValueError):
-            self.update_progress_value = None
+        previous_progress = self.update_progress_value
+        if phase == "error":
+            self.update_progress_value = previous_progress if previous_progress is not None else 0.0
+        else:
+            try:
+                self.update_progress_value = None if percent is None else max(0.0, min(100.0, float(percent)))
+            except (TypeError, ValueError):
+                self.update_progress_value = None
 
         if self.update_status_label is not None:
             try:
@@ -1935,7 +1939,14 @@ class NetZeroMailApp:
 
         if self.update_progress_bar is not None:
             try:
-                if self.update_progress_value is None:
+                if phase == "error":
+                    self.update_progress_bar.stop()
+                    self.update_progress_running = False
+                    self.update_progress_bar.configure(
+                        mode="determinate", maximum=100,
+                        value=self.update_progress_value,
+                    )
+                elif self.update_progress_value is None:
                     self.update_progress_bar.stop()
                     self.update_progress_bar.configure(mode="indeterminate")
                     if not self.update_progress_running:
@@ -1953,7 +1964,10 @@ class NetZeroMailApp:
 
         if self.update_percent_label is not None:
             try:
-                label = f"{self.update_progress_value:.0f}%" if self.update_progress_value is not None else "Working..."
+                if phase == "error":
+                    label = "Failed"
+                else:
+                    label = f"{self.update_progress_value:.0f}%" if self.update_progress_value is not None else "Working..."
                 self.update_percent_label.config(text=label)
             except tk.TclError:
                 self.update_percent_label = None
@@ -1989,7 +2003,7 @@ class NetZeroMailApp:
         try:
             messagebox.showinfo(
                 "NetZero Mail Updated",
-                f"NetZero Mail was updated successfully.\\n\\nYou are now running version {APP_VERSION}.",
+                f"NetZero Mail was updated successfully.\n\nYou are now running version {APP_VERSION}.",
                 parent=self.root,
             )
         except tk.TclError:
