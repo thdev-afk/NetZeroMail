@@ -20,7 +20,6 @@ AppPublisherURL=https://github.com/thdev-afk/NetZeroMail
 AppSupportURL=https://github.com/thdev-afk/NetZeroMail/issues
 AppUpdatesURL=https://github.com/thdev-afk/NetZeroMail/releases
 UninstallDisplayName=NetZero Mail
-UninstallDisplayVersion={#AppVersion}
 UninstallDisplayIcon={app}\NetZeroMail.exe
 DefaultDirName={localappdata}\Programs\NetZero Mail
 DefaultGroupName=NetZero Mail
