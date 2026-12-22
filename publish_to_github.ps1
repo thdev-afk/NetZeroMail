@@ -71,7 +71,7 @@ if ($LASTEXITCODE -ne 0) {
 if ($LASTEXITCODE -ne 0) { throw 'Could not push the release tag to GitHub.' }
 
 Write-Host ''
-Write-Host 'Source pushed. GitHub Actions will now compile the Windows EXE and publish the v1.8.0 release.' -ForegroundColor Green
+Write-Host 'Source pushed. GitHub Actions will now compile the Windows EXE, build the manual setup installer, and publish the v1.8.0 release.' -ForegroundColor Green
 Write-Host "Repository: https://github.com/$Repository"
 Write-Host "Actions:    https://github.com/$Repository/actions"
 Write-Host "Releases:   https://github.com/$Repository/releases"
