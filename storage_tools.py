@@ -293,5 +293,5 @@ def cleanup_safe_storage(
         if pycache.is_dir() and not pycache.is_symlink():
             _remove_tree(pycache, install_root, result)
 
-    result["removed_count"] = len(result["removed_items"])
+    result["removed_count"] = len(result["removed_items"]) + len(result["trimmed_logs"])
     return result
