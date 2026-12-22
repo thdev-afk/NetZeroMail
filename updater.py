@@ -376,7 +376,9 @@ try {
                 } catch {}
             } else { throw "Restart target was not found: $target" }
         } catch {
-            Write-Log ("UPDATE INSTALLED, BUT RESTART FAILED: " + $_.Exception.Message)
+            $script:UpdateFailed = $true
+            Update-UpdateWindow ("Update installed, but the application could not restart: " + $_.Exception.Message) 0
+            Write-Log ("ERROR: UPDATE INSTALLED, BUT RESTART FAILED: " + $_.Exception.ToString())
         }
     }
 }
