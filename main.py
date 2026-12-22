@@ -49,7 +49,7 @@ except Exception:
 
 
 APP_NAME = "NetZero Mail"
-APP_VERSION = "1.8.2"
+APP_VERSION = "1.8.3"
 UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
 SHUTDOWN_EVENT_NAME = r"Local\NetZeroMail_1_6_Shutdown"
 POP_SERVER = "pop.netzero.com"
@@ -4096,4 +4096,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
