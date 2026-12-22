@@ -1,0 +1,31 @@
+# Local application data / secrets
+config.json
+*.dpapi
+credentials.dpapi
+lan_sync_key.dpapi
+message_ids.json
+contacts.json
+lan_state.json
+emails/
+drafts/
+quarantine/
+render_cache/
+logs/
+*.log
+
+# Python / packaging
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+*.spec
+*.exe
+*.zip
+
+# IDE / operating system
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

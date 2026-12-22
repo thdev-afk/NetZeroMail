@@ -1,0 +1,449 @@
+"""Background GitHub Releases updater for NetZero Mail.
+
+Uses only the Python standard library. Downloads public GitHub release assets
+via HTTPS, verifies the SHA-256 sidecar, validates the update ZIP, and stages
+updates outside the mail-data directory. Installation is performed by a
+separate PowerShell process after NetZero Mail exits.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
+import zipfile
+from pathlib import Path, PurePosixPath
+from typing import Callable, Optional
+
+
+GITHUB_REPOSITORY = "thdev-afk/NetZeroMail"
+GITHUB_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPOSITORY}/releases/latest"
+UPDATE_ASSET_NAME = "NetZeroMail_Update.zip"
+CHECKSUM_ASSET_NAME = UPDATE_ASSET_NAME + ".sha256"
+MAX_UPDATE_BYTES = 350 * 1024 * 1024
+ALLOWED_FILES = {"main.py", "lan_sync.py", "updater.py", "NetZeroMail.exe"}
+
+
+# The helper waits for the app process to exit, backs up the old code/exe,
+# installs only the expected files, and then starts the updated app.
+_APPLY_SCRIPT = r'''param([Parameter(Mandatory=$true)][string]$JobFile)
+$ErrorActionPreference = "Stop"
+$job = Get-Content -LiteralPath $JobFile -Raw | ConvertFrom-Json
+$logFile = Join-Path $job.data_dir "updates\apply.log"
+$logDir = Split-Path -Parent $logFile
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+function Write-Log([string]$message) {
+    Add-Content -LiteralPath $logFile -Value ("{0} {1}" -f (Get-Date -Format o), $message)
+}
+try {
+    Write-Log "Waiting for NetZero Mail process $($job.parent_pid) to exit."
+    while (Get-Process -Id ([int]$job.parent_pid) -ErrorAction SilentlyContinue) {
+        Start-Sleep -Milliseconds 500
+    }
+
+    $stage = [string]$job.stage_dir
+    $install = [string]$job.install_dir
+    $backup = Join-Path $job.data_dir ("updates\backup-" + [string]$job.version)
+    New-Item -ItemType Directory -Force -Path $backup | Out-Null
+
+    if ([string]$job.mode -eq "source") {
+        $names = @("main.py", "lan_sync.py", "updater.py")
+        foreach ($name in $names) {
+            $source = Join-Path $stage $name
+            if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Staged update is missing $name" }
+            $target = Join-Path $install $name
+            if (Test-Path -LiteralPath $target -PathType Leaf) {
+                Copy-Item -LiteralPath $target -Destination (Join-Path $backup $name) -Force
+            }
+            $temporary = $target + ".update-tmp"
+            Copy-Item -LiteralPath $source -Destination $temporary -Force
+            Move-Item -LiteralPath $temporary -Destination $target -Force
+        }
+    }
+    elseif ([string]$job.mode -eq "frozen") {
+        $source = Join-Path $stage "NetZeroMail.exe"
+        if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Staged update does not contain NetZeroMail.exe" }
+        $target = [string]$job.target_exe
+        $temporary = $target + ".update-tmp"
+        Copy-Item -LiteralPath $source -Destination $temporary -Force
+        if (Test-Path -LiteralPath $target -PathType Leaf) {
+            $backupExe = Join-Path $backup ([IO.Path]::GetFileName($target))
+            Copy-Item -LiteralPath $target -Destination $backupExe -Force
+        }
+        Move-Item -LiteralPath $temporary -Destination $target -Force
+    }
+    else { throw "Unknown installation mode: $($job.mode)" }
+
+    Write-Log "Update $($job.version) installed successfully."
+    if ([bool]$job.restart) {
+        $target = [string]$job.restart_target
+        $startArgs = @($job.restart_args)
+        if (Test-Path -LiteralPath $target -PathType Leaf) {
+            Start-Process -FilePath $target -ArgumentList $startArgs -WorkingDirectory $install
+            Write-Log "Restarted NetZero Mail."
+        }
+        else {
+            Write-Log "Updated, but restart target was not found: $target"
+        }
+    }
+}
+catch {
+    Write-Log ("UPDATE FAILED: " + $_.Exception.Message)
+    if ($backup -and (Test-Path -LiteralPath $backup -PathType Container)) {
+        try {
+            if ([string]$job.mode -eq "source") {
+                foreach ($name in @("main.py", "lan_sync.py", "updater.py")) {
+                    $saved = Join-Path $backup $name
+                    if (Test-Path -LiteralPath $saved -PathType Leaf) {
+                        Copy-Item -LiteralPath $saved -Destination (Join-Path $job.install_dir $name) -Force
+                    }
+                }
+            }
+            elseif ([string]$job.mode -eq "frozen") {
+                $savedExe = Join-Path $backup ([IO.Path]::GetFileName([string]$job.target_exe))
+                if (Test-Path -LiteralPath $savedExe -PathType Leaf) {
+                    Copy-Item -LiteralPath $savedExe -Destination ([string]$job.target_exe) -Force
+                }
+            }
+            Write-Log "Rollback from update backup was attempted."
+        } catch { Write-Log ("Rollback also failed: " + $_.Exception.Message) }
+    }
+}
+'''
+
+
+def _version_tuple(value: str) -> tuple[int, ...]:
+    """Return numeric release components; suffixes are ignored for stable tags."""
+    match = re.search(r"(\d+(?:\.\d+){1,3})", str(value or ""))
+    if not match:
+        raise ValueError(f"Invalid version string: {value!r}")
+    return tuple(int(piece) for piece in match.group(1).split("."))
+
+
+def _safe_asset_url(url: str) -> bool:
+    if not isinstance(url, str):
+        return False
+    try:
+        parsed = urlsplit(url)
+        return parsed.scheme == "https" and parsed.hostname in {
+            "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com",
+        }
+    except Exception:
+        return False
+
+
+class GitHubUpdater:
+    def __init__(
+        self,
+        current_version: str,
+        data_dir: Path,
+        install_dir: Path,
+        frozen: bool = False,
+        executable: Optional[Path] = None,
+        on_result: Optional[Callable[[dict], None]] = None,
+    ):
+        self.current_version = str(current_version)
+        self.data_dir = Path(data_dir).resolve()
+        self.install_dir = Path(install_dir).resolve()
+        self.frozen = bool(frozen)
+        self.executable = Path(executable).resolve() if executable else None
+        self.on_result = on_result
+        self.updates_dir = self.data_dir / "updates"
+        self.staged_root = self.updates_dir / "staged"
+        self.log_file = self.updates_dir / "update.log"
+        self.updates_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._checking = False
+        self._last_result = self._existing_staged_result()
+
+    @property
+    def is_checking(self) -> bool:
+        with self._lock:
+            return self._checking
+
+    @property
+    def last_result(self) -> dict:
+        return dict(self._last_result)
+
+    @property
+    def has_staged_update(self) -> bool:
+        return bool(self._last_result.get("ready") and self._last_result.get("stage_dir"))
+
+    def _log(self, message: str) -> None:
+        try:
+            self.updates_dir.mkdir(parents=True, exist_ok=True)
+            with self.log_file.open("a", encoding="utf-8") as handle:
+                from datetime import datetime, timezone
+                handle.write(f"{datetime.now(timezone.utc).isoformat()} {message}\n")
+        except OSError:
+            pass
+
+    @staticmethod
+    def _request_bytes(url: str, max_bytes: int = MAX_UPDATE_BYTES) -> bytes:
+        if not _safe_asset_url(url):
+            raise ValueError("GitHub returned an unexpected update download URL.")
+        request = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "NetZeroMail-Updater/1.8.0",
+                "Accept": "application/octet-stream, application/vnd.github+json",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=45) as response:
+            final_url = response.geturl()
+            if not _safe_asset_url(final_url):
+                raise ValueError("Update download redirected to an unexpected host.")
+            data = response.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError("The update package is larger than the allowed download size.")
+        return data
+
+    @staticmethod
+    def _request_json(url: str) -> dict:
+        request = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "NetZeroMail-Updater/1.8.0",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=20) as response:
+            if not response.geturl().startswith("https://api.github.com/"):
+                raise ValueError("GitHub update metadata redirected unexpectedly.")
+            data = response.read(2 * 1024 * 1024)
+        value = json.loads(data.decode("utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("GitHub returned invalid release metadata.")
+        return value
+
+    def _existing_staged_result(self) -> dict:
+        pending_file = self.updates_dir / "pending.json"
+        try:
+            pending = json.loads(pending_file.read_text(encoding="utf-8-sig"))
+            stage_dir = Path(pending["stage_dir"]).resolve()
+            if not stage_dir.is_relative_to(self.staged_root.resolve()):
+                return {"ready": False, "status": "Staged update path is invalid."}
+            if not stage_dir.is_dir() or not (stage_dir / "update.json").is_file():
+                return {"ready": False, "status": "No update staged."}
+            update_info = json.loads((stage_dir / "update.json").read_text(encoding="utf-8-sig"))
+            version = str(update_info.get("version", ""))
+            if _version_tuple(version) <= _version_tuple(self.current_version):
+                return {"ready": False, "status": "No newer update staged."}
+            if self.frozen and not (stage_dir / "NetZeroMail.exe").is_file():
+                return {"ready": False, "status": "Staged update is missing the Windows executable."}
+            return {
+                "ready": True,
+                "status": f"Update {version} is downloaded and ready to install.",
+                "version": version,
+                "stage_dir": str(stage_dir),
+                "release_url": str(pending.get("release_url", "")),
+            }
+        except Exception:
+            return {"ready": False, "status": "No update staged."}
+
+    def check_async(self, force: bool = False) -> bool:
+        with self._lock:
+            if self._checking:
+                return False
+            self._checking = True
+        thread = threading.Thread(
+            target=self._check_worker,
+            args=(bool(force),),
+            daemon=True,
+            name="NetZeroMail-GitHubUpdater",
+        )
+        thread.start()
+        return True
+
+    def _check_worker(self, force: bool) -> None:
+        try:
+            result = self._check_and_stage()
+        except urllib.error.HTTPError as exc:
+            result = {"ready": False, "status": f"GitHub update check failed (HTTP {exc.code}).", "error": str(exc)}
+        except Exception as exc:
+            result = {"ready": False, "status": f"Update check failed: {exc}", "error": str(exc)}
+        finally:
+            with self._lock:
+                self._checking = False
+        # A temporary network/API failure must not discard an already staged
+        # and verified update. Keep it installable until the user applies it.
+        prior = self._last_result
+        if not result.get("ready") and prior.get("ready"):
+            prior_stage = Path(str(prior.get("stage_dir", "")))
+            if prior_stage.is_dir():
+                check_status = result.get("status", "The latest check did not find a newer release.")
+                preserved = dict(prior)
+                preserved["last_check_status"] = check_status
+                preserved["status"] = f"{prior.get('status', 'A verified update is staged.')} Latest check: {check_status}"
+                result = preserved
+        self._last_result = dict(result)
+        self._log(result.get("status", "Update check finished."))
+        if self.on_result:
+            try:
+                self.on_result(dict(result))
+            except Exception:
+                pass
+
+    def _check_and_stage(self) -> dict:
+        self._log("Checking GitHub for updates.")
+        release = self._request_json(GITHUB_RELEASE_API)
+        if release.get("draft") or release.get("prerelease"):
+            return {"ready": False, "status": "No stable update is currently published."}
+
+        tag = str(release.get("tag_name", "")).strip()
+        tag_match = re.fullmatch(r"v?(\d+\.\d+\.\d+)", tag, flags=re.IGNORECASE)
+        if not tag_match:
+            raise RuntimeError("The latest stable release tag is not a valid three-part version.")
+        latest_version = tag_match.group(1)
+        if _version_tuple(latest_version) <= _version_tuple(self.current_version):
+            return {"ready": False, "status": f"NetZero Mail {self.current_version} is up to date.", "version": self.current_version}
+
+        assets = release.get("assets") or []
+        by_name = {str(asset.get("name", "")): asset for asset in assets if isinstance(asset, dict)}
+        update_asset = by_name.get(UPDATE_ASSET_NAME)
+        checksum_asset = by_name.get(CHECKSUM_ASSET_NAME)
+        if not update_asset or not checksum_asset:
+            raise RuntimeError("The latest GitHub release is missing its update ZIP or SHA-256 file.")
+        update_url = update_asset.get("browser_download_url")
+        checksum_url = checksum_asset.get("browser_download_url")
+        if not _safe_asset_url(update_url) or not _safe_asset_url(checksum_url):
+            raise RuntimeError("GitHub supplied an invalid release asset URL.")
+
+        archive_bytes = self._request_bytes(update_url)
+        checksum_bytes = self._request_bytes(checksum_url, max_bytes=4096)
+        checksum_text = checksum_bytes.decode("ascii", errors="strict").strip().split()[0].lower()
+        actual_hash = hashlib.sha256(archive_bytes).hexdigest()
+        if not re.fullmatch(r"[0-9a-f]{64}", checksum_text) or actual_hash != checksum_text:
+            raise RuntimeError("The update ZIP failed SHA-256 verification and was not installed.")
+
+        temporary_zip = self.updates_dir / f"download-{latest_version}.zip.part"
+        temporary_zip.write_bytes(archive_bytes)
+        temp_stage = Path(tempfile.mkdtemp(prefix=f"staging-{latest_version}-", dir=self.updates_dir))
+        try:
+            with zipfile.ZipFile(temporary_zip, "r") as archive:
+                if len(archive.infolist()) > 50:
+                    raise RuntimeError("The update package contains too many files.")
+                total_uncompressed = sum(info.file_size for info in archive.infolist() if not info.is_dir())
+                if total_uncompressed > 180 * 1024 * 1024:
+                    raise RuntimeError("The update package expands beyond the allowed size.")
+                bad_member = archive.testzip()
+                if bad_member:
+                    raise RuntimeError(f"The update ZIP is damaged at {bad_member}.")
+                names = set()
+                for info in archive.infolist():
+                    if info.is_dir():
+                        continue
+                    member = PurePosixPath(info.filename)
+                    if member.is_absolute() or ".." in member.parts or len(member.parts) != 1:
+                        raise RuntimeError("The update ZIP contains an unsafe file path.")
+                    if member.name not in ALLOWED_FILES | {"update.json"}:
+                        continue
+                    names.add(member.name)
+                    destination = temp_stage / member.name
+                    with archive.open(info, "r") as source, destination.open("wb") as target:
+                        shutil.copyfileobj(source, target)
+                required = {"main.py", "lan_sync.py", "updater.py", "update.json"}
+                if not required.issubset(names):
+                    raise RuntimeError("The update package is missing required NetZero Mail files.")
+
+            update_info = json.loads((temp_stage / "update.json").read_text(encoding="utf-8-sig"))
+            if int(update_info.get("update_format", 0)) != 1:
+                raise RuntimeError("The update package format is not supported by this app version.")
+            package_version = str(update_info.get("version", ""))
+            if _version_tuple(package_version) != _version_tuple(latest_version):
+                raise RuntimeError("The update package version does not match its GitHub release tag.")
+            if self.frozen and not (temp_stage / "NetZeroMail.exe").is_file():
+                raise RuntimeError("This EXE installation needs a release package containing NetZeroMail.exe.")
+
+            self.staged_root.mkdir(parents=True, exist_ok=True)
+            final_stage = self.staged_root / latest_version
+            if final_stage.exists():
+                shutil.rmtree(final_stage, ignore_errors=True)
+            os.replace(temp_stage, final_stage)
+            pending = {
+                "version": latest_version,
+                "stage_dir": str(final_stage),
+                "release_url": str(release.get("html_url", "")),
+                "sha256": actual_hash,
+            }
+            pending_temp = self.updates_dir / "pending.json.tmp"
+            pending_temp.write_text(json.dumps(pending, indent=2), encoding="utf-8")
+            os.replace(pending_temp, self.updates_dir / "pending.json")
+            return {
+                "ready": True,
+                "status": f"NetZero Mail {latest_version} downloaded and ready to install.",
+                "version": latest_version,
+                "stage_dir": str(final_stage),
+                "release_url": str(release.get("html_url", "")),
+            }
+        finally:
+            try:
+                temporary_zip.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if temp_stage.exists():
+                shutil.rmtree(temp_stage, ignore_errors=True)
+
+    def schedule_install(self, parent_pid: int, restart: bool = True) -> tuple[bool, str]:
+        result = self._last_result
+        if not result.get("ready"):
+            return False, "There is no downloaded update to install."
+        stage_dir = Path(str(result.get("stage_dir", ""))).resolve()
+        if not stage_dir.is_dir():
+            return False, "The staged update files could not be found."
+
+        mode = "frozen" if self.frozen else "source"
+        if self.frozen and (not self.executable or not (stage_dir / "NetZeroMail.exe").is_file()):
+            return False, "The release does not contain an EXE update for this installation."
+        if not self.frozen and not all((stage_dir / name).is_file() for name in ("main.py", "lan_sync.py", "updater.py")):
+            return False, "The staged source update is incomplete."
+
+        helper = self.updates_dir / "apply_update.ps1"
+        helper.write_text(_APPLY_SCRIPT, encoding="utf-8")
+        restart_target = str(self.executable if self.frozen else Path(sys.executable).resolve())
+        restart_args = ["--background"] if self.frozen else [f'"{self.install_dir / "main.py"}"', "--background"]
+        job = {
+            "parent_pid": int(parent_pid),
+            "mode": mode,
+            "version": str(result.get("version", "")),
+            "stage_dir": str(stage_dir),
+            "install_dir": str(self.install_dir),
+            "data_dir": str(self.data_dir),
+            "target_exe": str(self.executable or ""),
+            "restart": bool(restart),
+            "restart_target": restart_target,
+            "restart_args": restart_args,
+        }
+        job_file = self.updates_dir / f"apply-job-{os.getpid()}.json"
+        job_file.write_text(json.dumps(job, indent=2), encoding="utf-8")
+        powershell = shutil.which("powershell.exe") or shutil.which("powershell")
+        if not powershell:
+            return False, "PowerShell was not found; the downloaded update remains staged."
+        creation_flags = 0
+        if os.name == "nt":
+            creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        try:
+            subprocess.Popen(
+                [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", str(helper), "-JobFile", str(job_file)],
+                cwd=str(self.install_dir),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=creation_flags,
+            )
+            self._log(f"Scheduled update {result.get('version')} for installation after process exit.")
+            return True, f"Update {result.get('version')} will install as NetZero Mail exits."
+        except Exception as exc:
+            self._log(f"Could not start update helper: {exc}")
+            return False, f"Could not start the update installer: {exc}"

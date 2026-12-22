@@ -1,0 +1,62 @@
+name: NetZero Mail CI and Windows Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip pyinstaller -r requirements.txt
+      - name: Compile application
+        run: python -m py_compile main.py lan_sync.py updater.py
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install build dependencies
+        run: python -m pip install --upgrade pip pyinstaller -r requirements.txt
+      - name: Build Windows executable
+        shell: pwsh
+        run: pyinstaller --noconfirm --clean --onefile --windowed --name NetZeroMail --collect-all cryptography --collect-all PIL --collect-all pystray --collect-all tkinterweb main.py
+      - name: Create updater package and checksum
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          $bundle = Join-Path $PWD 'release_bundle'
+          New-Item -ItemType Directory -Force -Path $bundle | Out-Null
+          Copy-Item main.py, lan_sync.py, updater.py -Destination $bundle
+          Copy-Item dist\NetZeroMail.exe -Destination $bundle
+          @{ version = $version; product = 'NetZero Mail'; update_format = 1 } | ConvertTo-Json | Set-Content -Encoding ascii (Join-Path $bundle 'update.json')
+          Compress-Archive -Path (Join-Path $bundle '*') -DestinationPath NetZeroMail_Update.zip -Force
+          $hash = (Get-FileHash NetZeroMail_Update.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -NoNewline -Encoding ascii NetZeroMail_Update.zip.sha256 $hash
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh release create $env:GITHUB_REF_NAME NetZeroMail_Update.zip NetZeroMail_Update.zip.sha256 dist\NetZeroMail.exe --title "NetZero Mail $env:GITHUB_REF_NAME" --notes "Windows release. The application checks this release feed for verified background updates." --latest
