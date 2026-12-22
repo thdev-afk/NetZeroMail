@@ -882,6 +882,8 @@ class GitHubUpdater:
         if os.name == "nt":
             creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
         helper_console_log = self.updates_dir / "apply-helper-output.log"
+        helper_ready_file = self.updates_dir / "apply-window-ready.json"
+        helper_ready_file.unlink(missing_ok=True)
         try:
             # Keep the helper detached from the main app, but do not hide its
             # own Windows Forms status window. Capture PowerShell startup
@@ -907,24 +909,52 @@ class GitHubUpdater:
                     close_fds=True,
                     creationflags=creation_flags,
                 )
-            time.sleep(0.75)
-            if helper_process.poll() is not None:
+
+            # Do not close NetZero Mail until the helper confirms that its
+            # visible status window is actually open. This also detects a
+            # PowerShell startup failure or a security-software block.
+            ready_payload = None
+            for _attempt in range(30):
+                if helper_ready_file.is_file():
+                    try:
+                        ready_payload = json.loads(helper_ready_file.read_text(encoding="utf-8-sig"))
+                    except (OSError, ValueError):
+                        ready_payload = None
+                    if ready_payload is not None:
+                        break
+                if helper_process.poll() is not None:
+                    break
+                time.sleep(0.2)
+
+            if not ready_payload or not ready_payload.get("window_available"):
                 startup_output = ""
                 try:
                     startup_output = helper_console_log.read_text(encoding="utf-8", errors="replace")[-4000:].strip()
                 except OSError:
                     pass
-                detail = f"Update helper exited immediately with code {helper_process.returncode}."
+                if helper_process.poll() is None:
+                    try:
+                        helper_process.terminate()
+                        helper_process.wait(timeout=2)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                if ready_payload and not ready_payload.get("window_available"):
+                    detail = "PowerShell started, but the Windows installer status window could not be created."
+                elif helper_process.poll() is not None:
+                    detail = f"Update helper exited before opening its status window (code {helper_process.returncode})."
+                else:
+                    detail = "The update helper did not confirm that its status window opened within 6 seconds."
                 if startup_output:
                     detail += f" PowerShell output: {startup_output}"
                 raise RuntimeError(detail)
+
             self._log(
                 f"Started visible update helper PID {helper_process.pid} for version "
-                f"{result.get('version')}; its status window will report installation progress."
+                f"{result.get('version')}; its status window confirmed ready."
             )
             return True, (
-                f"Update {result.get('version')} is queued. A separate installation window "
-                "will show progress and any errors after NetZero Mail closes."
+                f"Update {result.get('version')} is queued. The installer status window is open "
+                "and will show progress and any errors after NetZero Mail closes."
             )
         except Exception as exc:
             self._log(f"Could not start update helper: {exc}")
