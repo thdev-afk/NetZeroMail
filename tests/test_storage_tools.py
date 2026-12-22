@@ -13,7 +13,7 @@ class StorageReportTests(unittest.TestCase):
     def test_report_deduplicates_paths_on_the_same_volume(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            fake_usage = storage_tools.shutil._ntuple_diskusage(total=100 * storage_tools.GIB, used=98 * storage_tools.GIB, free=2 * storage_tools.GIB)
+            fake_usage = storage_tools.shutil._ntuple_diskusage(total=100 * storage_tools.GIB, used=96 * storage_tools.GIB, free=4 * storage_tools.GIB)
             with mock.patch.object(storage_tools.shutil, "disk_usage", return_value=fake_usage) as disk_usage:
                 report = storage_tools.get_storage_report((root, root / "subfolder"))
             self.assertEqual(len(report["volumes"]), 1)
