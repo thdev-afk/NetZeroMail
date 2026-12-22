@@ -19,7 +19,6 @@ class VersionParsingTests(unittest.TestCase):
 
     def test_storage_module_is_included_in_verified_update_package(self):
         self.assertIn("storage_tools.py", ALLOWED_FILES)
-        self.assertIn('"storage_tools.py"', _APPLY_SCRIPT if False else str(ALLOWED_FILES))
 
     def test_update_cleans_older_installs_and_refreshes_display_version(self):
         self.assertIn("Remove-OlderNetZeroInstalls", _APPLY_SCRIPT)
