@@ -36,9 +36,11 @@ class VersionParsingTests(unittest.TestCase):
 
     def test_apply_helper_shows_live_window_and_keeps_errors_visible(self):
         self.assertIn("System.Windows.Forms", _APPLY_SCRIPT)
+        self.assertIn("[System.Drawing.Size]::new(650, 440)", _APPLY_SCRIPT)
         self.assertIn("function Initialize-UpdateWindow", _APPLY_SCRIPT)
         self.assertIn("function Complete-UpdateWindow", _APPLY_SCRIPT)
         self.assertIn("function Wait-ForUpdateWindowClose", _APPLY_SCRIPT)
+        self.assertIn("apply-window-ready.json", _APPLY_SCRIPT)
         self.assertIn("UPDATE INSTALLED, BUT RESTART FAILED", _APPLY_SCRIPT)
         self.assertIn("apply.log", _APPLY_SCRIPT)
 
@@ -53,8 +55,9 @@ class VersionParsingTests(unittest.TestCase):
         self.assertNotIn('"Hidden"', schedule_section)
         self.assertIn('"RemoteSigned"', schedule_section)
         self.assertIn("apply-helper-output.log", schedule_section)
+        self.assertIn("apply-window-ready.json", schedule_section)
         self.assertIn("stderr=subprocess.STDOUT", schedule_section)
-        self.assertIn("status window will report installation progress", schedule_section)
+        self.assertIn("status window confirmed ready", schedule_section)
 
     def test_release_url_requires_github_https(self):
         self.assertTrue(_safe_asset_url("https://github.com/example/project/releases/download/v1.0.0/app.zip"))
