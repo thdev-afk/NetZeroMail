@@ -21,6 +21,8 @@ class VersionParsingTests(unittest.TestCase):
         self.assertIn("storage_tools.py", ALLOWED_FILES)
         self.assertIn('$names = @("main.py", "lan_sync.py", "updater.py", "storage_tools.py")', _APPLY_SCRIPT)
         self.assertIn('foreach ($name in @("main.py", "lan_sync.py", "updater.py", "storage_tools.py"))', _APPLY_SCRIPT)
+        updater_source = (ROOT / "updater.py").read_text(encoding="utf-8")
+        self.assertIn('("main.py", "lan_sync.py", "updater.py", "storage_tools.py")', updater_source)
 
     def test_update_cleans_older_installs_and_refreshes_display_version(self):
         self.assertIn("Remove-OlderNetZeroInstalls", _APPLY_SCRIPT)
