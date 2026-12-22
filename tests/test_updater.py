@@ -1,9 +1,10 @@
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
-from updater import ALLOWED_FILES, _APPLY_SCRIPT, _safe_asset_url, _version_tuple
+from updater import ALLOWED_FILES, GitHubUpdater, _APPLY_SCRIPT, _safe_asset_url, _version_tuple
 
 
 class VersionParsingTests(unittest.TestCase):
@@ -33,10 +34,77 @@ class VersionParsingTests(unittest.TestCase):
         self.assertIn("DisplayVersion", _APPLY_SCRIPT)
         self.assertIn("Start-Process", _APPLY_SCRIPT)
 
+    def test_apply_helper_starts_exe_without_empty_argument_list(self):
+        self.assertIn('if ($startArgs.Count -gt 0)', _APPLY_SCRIPT)
+        self.assertIn('Start-Process -FilePath $target -WorkingDirectory $install', _APPLY_SCRIPT)
+        self.assertIn('Preserve the one-time startup confirmation marker', _APPLY_SCRIPT)
+
     def test_release_url_requires_github_https(self):
         self.assertTrue(_safe_asset_url("https://github.com/example/project/releases/download/v1.0.0/app.zip"))
         self.assertFalse(_safe_asset_url("http://github.com/example/project/app.zip"))
         self.assertFalse(_safe_asset_url("https://evilgithub.com/example/project/app.zip"))
+
+
+class DownloadProgressTests(unittest.TestCase):
+    def test_streamed_download_reports_real_percentage(self):
+        class FakeResponse:
+            headers = {"Content-Length": "8"}
+
+            def __init__(self):
+                self.parts = [b"abcd", b"efgh", b""]
+
+            def geturl(self):
+                return "https://github.com/example/project/releases/download/v1.0.0/app.zip"
+
+            def read(self, _size):
+                return self.parts.pop(0)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        response = FakeResponse()
+        events = []
+        url = "https://github.com/example/project/releases/download/v1.0.0/app.zip"
+        with mock.patch("updater.urllib.request.urlopen", return_value=response):
+            data = GitHubUpdater._request_bytes(
+                url,
+                progress_callback=events.append,
+                progress_start=10,
+                progress_end=90,
+            )
+
+        self.assertEqual(data, b"abcdefgh")
+        percentages = [event["percent"] for event in events if event["percent"] is not None]
+        self.assertEqual(percentages[0], 10)
+        self.assertEqual(percentages[-1], 90)
+        self.assertEqual(sorted(percentages), percentages)
+        self.assertGreater(len(percentages), 2)
+
+    def test_request_rejects_oversized_stream(self):
+        class FakeResponse:
+            headers = {"Content-Length": "8"}
+
+            def geturl(self):
+                return "https://github.com/example/project/releases/download/v1.0.0/app.zip"
+
+            def read(self, _size):
+                return b"123456789"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        with mock.patch("updater.urllib.request.urlopen", return_value=FakeResponse()):
+            with self.assertRaises(ValueError):
+                GitHubUpdater._request_bytes(
+                    "https://github.com/example/project/releases/download/v1.0.0/app.zip",
+                    max_bytes=8,
+                )
 
 
 if __name__ == "__main__":
