@@ -33,6 +33,8 @@ def _existing_parent(path: Path) -> Path:
     candidate = path.expanduser()
     while not candidate.exists() and candidate != candidate.parent:
         candidate = candidate.parent
+    if candidate.exists() and not candidate.is_dir():
+        candidate = candidate.parent
     return candidate if candidate.exists() else Path.home()
 
 
