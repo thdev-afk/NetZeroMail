@@ -23,7 +23,7 @@ class StorageReportTests(unittest.TestCase):
 
     def test_critical_free_space_triggers_automatic_cleanup_flag(self):
         with tempfile.TemporaryDirectory() as temp:
-            fake_usage = storage_tools.shutil._ntuple_diskusage(total=100 * storage_tools.GIB, used=99 * storage_tools.GIB, free=storage_tools.GIB)
+            fake_usage = storage_tools.shutil._ntuple_diskusage(total=100 * storage_tools.GIB, used=99 * storage_tools.GIB + 600 * storage_tools.MIB, free=400 * storage_tools.MIB)
             with mock.patch.object(storage_tools.shutil, "disk_usage", return_value=fake_usage):
                 report = storage_tools.get_storage_report((Path(temp),))
             self.assertTrue(report["low"])
