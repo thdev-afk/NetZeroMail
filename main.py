@@ -223,6 +223,45 @@ def clear_password():
         pass
 
 
+def get_registered_install_executable():
+    """Return the canonical EXE path saved by the per-user installer."""
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\\NetZeroMail") as key:
+            value, _ = winreg.QueryValueEx(key, "ExecutablePath")
+        candidate = Path(str(value)).expanduser()
+        if candidate.is_file():
+            return candidate.resolve()
+    except (OSError, ValueError, TypeError):
+        pass
+    except Exception:
+        pass
+    return None
+
+
+def redirect_legacy_install_launch():
+    """Redirect an old shortcut/auto-start EXE to the installer's current EXE."""
+    if os.name != "nt" or not bool(getattr(sys, "frozen", False)):
+        return False
+    registered = get_registered_install_executable()
+    if registered is None:
+        return False
+    try:
+        current = Path(sys.executable).resolve()
+        if os.path.normcase(str(current)) == os.path.normcase(str(registered)):
+            return False
+        subprocess.Popen(
+            [str(registered), *sys.argv[1:]],
+            cwd=str(registered.parent),
+            close_fds=True,
+        )
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 # ----------------------------------------------------------------------
 # Independent LAN pairing key. This is unrelated to the email/password.
 # The secret is encrypted at rest with Windows DPAPI and shared only through
@@ -1777,8 +1816,9 @@ class NetZeroMailApp:
             return
         try:
             frozen = bool(getattr(sys, "frozen", False))
-            install_dir = Path(sys.executable).resolve().parent if frozen else Path(__file__).resolve().parent
-            executable = Path(sys.executable).resolve() if frozen else None
+            registered_executable = get_registered_install_executable() if frozen else None
+            executable = registered_executable or (Path(sys.executable).resolve() if frozen else None)
+            install_dir = executable.parent if executable is not None else Path(__file__).resolve().parent
             self.updater = GitHubUpdater(
                 current_version=APP_VERSION,
                 data_dir=BASE,
@@ -4073,6 +4113,12 @@ def main():
                 kernel32.CloseHandle(handle)
         except Exception:
             pass
+        return
+
+    # Old Start Menu/Desktop shortcuts and startup entries can survive an
+    # installation moved to a new folder. Always hand them to the canonical
+    # EXE recorded by the installer before acquiring the single-instance lock.
+    if redirect_legacy_install_launch():
         return
 
     if not acquire_single_instance():
