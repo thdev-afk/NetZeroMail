@@ -37,14 +37,21 @@ ALLOWED_FILES = {"main.py", "lan_sync.py", "updater.py", "NetZeroMail.exe"}
 # installs only the expected files, and then starts the updated app.
 _APPLY_SCRIPT = r'''param([Parameter(Mandatory=$true)][string]$JobFile)
 $ErrorActionPreference = "Stop"
-$job = Get-Content -LiteralPath $JobFile -Raw | ConvertFrom-Json
-$logFile = Join-Path $job.data_dir "updates\apply.log"
-$logDir = Split-Path -Parent $logFile
-New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$job = $null
+$logFile = Join-Path (Split-Path -Parent $JobFile) "apply.log"
+$backup = $null
+$installComplete = $false
 function Write-Log([string]$message) {
-    Add-Content -LiteralPath $logFile -Value ("{0} {1}" -f (Get-Date -Format o), $message)
+    try {
+        $logDir = Split-Path -Parent $logFile
+        New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+        Add-Content -LiteralPath $logFile -Value ("{0} {1}" -f (Get-Date -Format o), $message)
+    } catch {}
 }
 try {
+    $job = Get-Content -LiteralPath $JobFile -Raw | ConvertFrom-Json
+    $logFile = Join-Path $job.data_dir "updates\apply.log"
+    Write-Log "Update helper started for version $($job.version)."
     Write-Log "Waiting for NetZero Mail process $($job.parent_pid) to exit."
     while (Get-Process -Id ([int]$job.parent_pid) -ErrorAction SilentlyContinue) {
         Start-Sleep -Milliseconds 500
@@ -83,22 +90,33 @@ try {
     }
     else { throw "Unknown installation mode: $($job.mode)" }
 
-    Write-Log "Update $($job.version) installed successfully."
+    $installComplete = $true
+    Write-Log "Update $($job.version) installed and verified successfully."
+    try {
+        $statusFile = Join-Path $job.data_dir "updates\update-status.json"
+        @{ version = [string]$job.version; installed = $true; installed_at = (Get-Date -Format o); restart = "pending" } |
+            ConvertTo-Json | Set-Content -LiteralPath $statusFile -Encoding utf8
+    } catch {}
     if ([bool]$job.restart) {
         $target = [string]$job.restart_target
         $startArgs = @($job.restart_args)
-        if (Test-Path -LiteralPath $target -PathType Leaf) {
-            Start-Process -FilePath $target -ArgumentList $startArgs -WorkingDirectory $install
-            Write-Log "Restarted NetZero Mail."
-        }
-        else {
-            Write-Log "Updated, but restart target was not found: $target"
+        try {
+            if (Test-Path -LiteralPath $target -PathType Leaf) {
+                Start-Process -FilePath $target -ArgumentList $startArgs -WorkingDirectory $install -ErrorAction Stop | Out-Null
+                Write-Log "Restarted NetZero Mail from $target."
+                try {
+                    @{ version = [string]$job.version; installed = $true; installed_at = (Get-Date -Format o); restart = "started" } |
+                        ConvertTo-Json | Set-Content -LiteralPath $statusFile -Encoding utf8
+                } catch {}
+            } else { throw "Restart target was not found: $target" }
+        } catch {
+            Write-Log ("UPDATE INSTALLED, BUT RESTART FAILED: " + $_.Exception.Message)
         }
     }
 }
 catch {
-    Write-Log ("UPDATE FAILED: " + $_.Exception.Message)
-    if ($backup -and (Test-Path -LiteralPath $backup -PathType Container)) {
+    Write-Log ("UPDATE FAILED BEFORE INSTALL COMPLETED: " + $_.Exception.Message)
+    if (!$installComplete -and $backup -and (Test-Path -LiteralPath $backup -PathType Container)) {
         try {
             if ([string]$job.mode -eq "source") {
                 foreach ($name in @("main.py", "lan_sync.py", "updater.py")) {
@@ -114,7 +132,7 @@ catch {
                     Copy-Item -LiteralPath $savedExe -Destination ([string]$job.target_exe) -Force
                 }
             }
-            Write-Log "Rollback from update backup was attempted."
+            Write-Log "Rollback from failed file installation was attempted."
         } catch { Write-Log ("Rollback also failed: " + $_.Exception.Message) }
     }
 }
@@ -362,6 +380,10 @@ class GitHubUpdater:
             package_version = str(update_info.get("version", ""))
             if _version_tuple(package_version) != _version_tuple(latest_version):
                 raise RuntimeError("The update package version does not match its GitHub release tag.")
+            source_text = (temp_stage / "main.py").read_text(encoding="utf-8-sig")
+            source_match = re.search(r'APP_VERSION\s*=\s*"([^"]+)"', source_text)
+            if not source_match or _version_tuple(source_match.group(1)) != _version_tuple(latest_version):
+                raise RuntimeError("The update package's main.py version does not match its release tag; refusing a mismatched or older build.")
             if self.frozen and not (temp_stage / "NetZeroMail.exe").is_file():
                 raise RuntimeError("This EXE installation needs a release package containing NetZeroMail.exe.")
 
@@ -437,7 +459,7 @@ class GitHubUpdater:
         if os.name == "nt":
             creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
         try:
-            subprocess.Popen(
+            helper_process = subprocess.Popen(
                 [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", str(helper), "-JobFile", str(job_file)],
                 cwd=str(self.install_dir),
                 stdin=subprocess.DEVNULL,
@@ -446,8 +468,10 @@ class GitHubUpdater:
                 close_fds=True,
                 creationflags=creation_flags,
             )
-            self._log(f"Scheduled update {result.get('version')} for installation after process exit.")
-            return True, f"Update {result.get('version')} will install as NetZero Mail exits."
+            if helper_process.poll() is not None:
+                raise RuntimeError(f"Update helper exited immediately with code {helper_process.returncode}.")
+            self._log(f"Started update helper PID {helper_process.pid} for version {result.get('version')}; waiting for app PID {parent_pid}.")
+            return True, f"Update {result.get('version')} is queued. The installer will run after NetZero Mail closes."
         except Exception as exc:
             self._log(f"Could not start update helper: {exc}")
             return False, f"Could not start the update installer: {exc}"
