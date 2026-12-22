@@ -1,6 +1,6 @@
 import unittest
 
-from updater import _safe_asset_url, _version_tuple
+from updater import _APPLY_SCRIPT, _safe_asset_url, _version_tuple
 
 
 class VersionParsingTests(unittest.TestCase):
@@ -16,6 +16,12 @@ class VersionParsingTests(unittest.TestCase):
     def test_invalid_version(self):
         with self.assertRaises(ValueError):
             _version_tuple("not-a-version")
+
+    def test_update_cleans_older_installs_and_refreshes_display_version(self):
+        self.assertIn("Remove-OlderNetZeroInstalls", _APPLY_SCRIPT)
+        self.assertIn("HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", _APPLY_SCRIPT)
+        self.assertIn("DisplayVersion", _APPLY_SCRIPT)
+        self.assertIn("Start-Process", _APPLY_SCRIPT)
 
     def test_release_url_requires_github_https(self):
         self.assertTrue(_safe_asset_url("https://github.com/example/project/releases/download/v1.0.0/app.zip"))
