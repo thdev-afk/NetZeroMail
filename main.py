@@ -229,7 +229,7 @@ def get_registered_install_executable():
         return None
     try:
         import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\\NetZeroMail") as key:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\NetZeroMail") as key:
             value, _ = winreg.QueryValueEx(key, "ExecutablePath")
         candidate = Path(str(value)).expanduser()
         if candidate.is_file():
