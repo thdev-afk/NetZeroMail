@@ -532,7 +532,7 @@ class GitHubUpdater:
         mode = "frozen" if self.frozen else "source"
         if self.frozen and (not self.executable or not (stage_dir / "NetZeroMail.exe").is_file()):
             return False, "The release does not contain an EXE update for this installation."
-        if not self.frozen and not all((stage_dir / name).is_file() for name in ("main.py", "lan_sync.py", "updater.py")):
+        if not self.frozen and not all((stage_dir / name).is_file() for name in ("main.py", "lan_sync.py", "updater.py", "storage_tools.py")):
             return False, "The staged source update is incomplete."
 
         helper = self.updates_dir / "apply_update.ps1"
