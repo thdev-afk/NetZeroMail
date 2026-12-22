@@ -42,6 +42,8 @@ jobs:
         shell: pwsh
         run: choco install innosetup --no-progress -y
       - name: Build manual Windows installer
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         shell: pwsh
         run: |
           $version = $env:RELEASE_TAG -replace '^v', ''
@@ -55,6 +57,8 @@ jobs:
           $hash = (Get-FileHash 'release_output\NetZeroMail-Setup.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -NoNewline -Encoding ascii 'release_output\NetZeroMail-Setup.exe.sha256' $hash
       - name: Create updater package and checksum
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         shell: pwsh
         run: |
           $version = $env:RELEASE_TAG -replace '^v', ''
