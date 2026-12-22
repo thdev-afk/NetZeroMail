@@ -45,7 +45,6 @@ def get_storage_report(paths: Iterable[str | os.PathLike]) -> dict:
     for item in paths:
         try:
             location = _existing_parent(Path(item).resolve())
-            usage = shutil.disk_usage(location)
             try:
                 device = location.stat().st_dev
             except OSError:
@@ -54,6 +53,7 @@ def get_storage_report(paths: Iterable[str | os.PathLike]) -> dict:
             identity = os.path.normcase(drive) if drive else f"device:{device}"
             if identity in seen:
                 continue
+            usage = shutil.disk_usage(location)
             seen.add(identity)
 
             free_ratio = (usage.free / usage.total) if usage.total else 0.0
