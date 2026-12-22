@@ -1715,6 +1715,7 @@ class NetZeroMailApp:
         self.background_enabled = bool(config_at_start.get("background_enabled", True))
         self.auto_updates_enabled = bool(config_at_start.get("auto_updates_enabled", True))
         self.updater = None
+        self._update_install_scheduled = False
         self.update_status_text = "Update checking has not run yet."
         self.update_window = None
         self.update_status_label = None
@@ -1889,9 +1890,20 @@ class NetZeroMailApp:
         version = self.updater.last_result.get("version", "the downloaded update")
         if messagebox.askyesno(
             "Install NetZero Mail Update",
-            f"Install NetZero Mail {version} now? The app will safely finish active mail work, close, install the update, and reopen.",
+            f"Install NetZero Mail {version} now? The installer will start first, wait for the app to close, verify the update, and reopen NetZero Mail.",
             parent=self.update_window or self.root,
         ):
+            try:
+                ok, detail = self.updater.schedule_install(parent_pid=os.getpid(), restart=True)
+            except Exception as exc:
+                ok, detail = False, f"Could not prepare the update: {exc}"
+            if not ok:
+                messagebox.showerror("Update not started", detail, parent=self.update_window or self.root)
+                self._apply_update_result(self.updater.last_result)
+                return
+            self._update_install_scheduled = True
+            self.update_status_text = detail
+            self._apply_update_result({"status": detail, "ready": False})
             self.exit_application(force=True)
 
     def _setup_style(self):
@@ -3981,16 +3993,8 @@ class NetZeroMailApp:
             except Exception:
                 pass
             self.shutdown_event_handle = None
-        if self.updater is not None and self.updater.has_staged_update:
-            try:
-                ok, detail = self.updater.schedule_install(parent_pid=os.getpid(), restart=True)
-                if not ok:
-                    self.updater._log(f"Update remains staged because installation could not be scheduled: {detail}")
-            except Exception as exc:
-                try:
-                    self.updater._log(f"Could not schedule staged update: {exc}")
-                except Exception:
-                    pass
+        if self.updater is not None and self.updater.has_staged_update and not self._update_install_scheduled:
+            self.updater._log("App closed with a staged update that was not explicitly scheduled.")
         try:
             self.root.destroy()
         except tk.TclError:
