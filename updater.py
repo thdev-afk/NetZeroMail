@@ -60,36 +60,62 @@ function Remove-OlderNetZeroInstalls {
     if (!(Test-Path -LiteralPath $root)) { return }
 
     $targetDir = [IO.Path]::GetFullPath([string]$job.install_dir).TrimEnd('\')
+    $targetExe = [string]$job.target_exe
     $activeUninstaller = ""
     try {
         $appKey = Get-ItemProperty -LiteralPath "HKCU:\Software\NetZeroMail" -ErrorAction Stop
         $activeUninstaller = [string]$appKey.UninstallerPath
     } catch {}
 
-    foreach ($key in @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
+    $entries = @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)
+    if ([string]::IsNullOrWhiteSpace($activeUninstaller)) {
+        foreach ($key in $entries) {
+            try {
+                $entry = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction Stop
+                if ([string]$entry.DisplayName -ieq "NetZero Mail" -and [string]$entry.Publisher -ieq "thdev-afk") {
+                    $candidate = Get-UninstallerExe ([string]$entry.UninstallString)
+                    if ($candidate) {
+                        $candidateDir = [IO.Path]::GetFullPath((Split-Path -Parent $candidate)).TrimEnd('\')
+                        if ([string]::Equals($candidateDir, $targetDir, [StringComparison]::OrdinalIgnoreCase)) {
+                            $activeUninstaller = $candidate
+                            break
+                        }
+                    }
+                }
+            } catch {}
+        }
+    }
+
+    foreach ($key in $entries) {
         try {
             $entry = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction Stop
-            if ([string]$entry.DisplayName -cne "NetZero Mail" -or [string]$entry.Publisher -cne "thdev-afk") { continue }
+            if ([string]$entry.DisplayName -ine "NetZero Mail" -or [string]$entry.Publisher -ine "thdev-afk") { continue }
+
             $uninstaller = Get-UninstallerExe ([string]$entry.UninstallString)
             if ($uninstaller -and $activeUninstaller -and
                 [string]::Equals($uninstaller, $activeUninstaller, [StringComparison]::OrdinalIgnoreCase)) {
+                Set-ItemProperty -LiteralPath $key.PSPath -Name DisplayVersion -Value ([string]$job.version) -ErrorAction SilentlyContinue
+                Set-ItemProperty -LiteralPath $key.PSPath -Name DisplayIcon -Value ($targetExe + ",0") -ErrorAction SilentlyContinue
+                Set-ItemProperty -LiteralPath $key.PSPath -Name InstallLocation -Value $targetDir -ErrorAction SilentlyContinue
+                Write-Log "Updated Installed Apps display version to $($job.version)."
                 continue
             }
 
             if ($uninstaller) {
                 $oldDir = [IO.Path]::GetFullPath((Split-Path -Parent $uninstaller)).TrimEnd('\')
                 if ([string]::Equals($oldDir, $targetDir, [StringComparison]::OrdinalIgnoreCase)) {
-                    # Never execute a second uninstaller from the active folder.
-                    if ($activeUninstaller) {
-                        Remove-Item -LiteralPath $key.PSPath -Recurse -Force -ErrorAction SilentlyContinue
-                        Write-Log "Removed duplicate NetZero Mail uninstall registration in the current folder."
-                    }
+                    Remove-Item -LiteralPath $key.PSPath -Recurse -Force -ErrorAction SilentlyContinue
+                    Write-Log "Removed a duplicate NetZero Mail uninstall registration in the current folder."
                     continue
                 }
                 if (Test-Path -LiteralPath $uninstaller -PathType Leaf) {
                     Write-Log "Removing older NetZero Mail installation from $oldDir."
                     $process = Start-Process -FilePath $uninstaller -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -WorkingDirectory $oldDir -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop
-                    Write-Log "Older NetZero Mail uninstaller exited with code $($process.ExitCode)."
+                    if ($process.ExitCode -eq 0) {
+                        Write-Log "Older NetZero Mail installation removed."
+                    } else {
+                        Write-Log "Older uninstaller returned code $($process.ExitCode); its entry was left in place."
+                    }
                 } else {
                     Remove-Item -LiteralPath $key.PSPath -Recurse -Force -ErrorAction SilentlyContinue
                     Write-Log "Removed an orphaned NetZero Mail uninstall registration."
@@ -103,15 +129,19 @@ function Remove-OlderNetZeroInstalls {
         }
     }
 
+    try {
+        Set-ItemProperty -LiteralPath "HKCU:\Software\NetZeroMail" -Name InstalledVersion -Value ([string]$job.version) -ErrorAction SilentlyContinue
+    } catch {}
+
     # An older uninstaller may have removed the shared Start Menu shortcut.
     try {
         $programs = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
         if (Test-Path -LiteralPath $programs -PathType Container) {
             $shell = New-Object -ComObject WScript.Shell
             $shortcut = $shell.CreateShortcut((Join-Path $programs "NetZero Mail.lnk"))
-            $shortcut.TargetPath = [string]$job.target_exe
+            $shortcut.TargetPath = $targetExe
             $shortcut.WorkingDirectory = $targetDir
-            $shortcut.IconLocation = [string]$job.target_exe
+            $shortcut.IconLocation = $targetExe
             $shortcut.Save()
         }
     } catch {
