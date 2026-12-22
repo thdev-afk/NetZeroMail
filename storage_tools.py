@@ -242,7 +242,8 @@ def cleanup_safe_storage(
                                 continue
                         except OSError:
                             continue
-                        _remove_tree(child, staged_root, result)
+                        if _is_old(child, 7 * 24 * 3600, current_time):
+                            _remove_tree(child, staged_root, result)
                 except OSError:
                     pass
 
@@ -275,8 +276,11 @@ def cleanup_safe_storage(
         except OSError:
             pass
 
-        for log_name in ("update.log", "apply.log"):
-            _trim_log(updates_root / log_name, 2 * 1024 * 1024, 768 * 1024, result)
+        # The updater can append update.log while an update check runs.
+        # Leave that live log alone during a concurrent check.
+        if not updater_busy:
+            _trim_log(updates_root / "update.log", 2 * 1024 * 1024, 768 * 1024, result)
+        _trim_log(updates_root / "apply.log", 2 * 1024 * 1024, 768 * 1024, result)
 
     # Trim the application's connection log while keeping its recent tail.
     _trim_log(data_root / "logs" / "connection.log", 2 * 1024 * 1024, 768 * 1024, result)
