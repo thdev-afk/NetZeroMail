@@ -1,4 +1,7 @@
 import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
 
 from updater import ALLOWED_FILES, _APPLY_SCRIPT, _safe_asset_url, _version_tuple
 
