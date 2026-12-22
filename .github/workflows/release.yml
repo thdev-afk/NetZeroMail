@@ -1,13 +1,12 @@
-name: NetZero Mail CI and Windows Release
+name: NetZero Mail CI
 
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test:
@@ -25,78 +24,3 @@ jobs:
         run: python -m py_compile main.py lan_sync.py updater.py
       - name: Run tests
         run: python -m unittest discover -s tests -v
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
-    runs-on: windows-latest
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v7
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: Install build dependencies
-        run: python -m pip install --upgrade pip pyinstaller -r requirements.txt
-      - name: Verify release tag matches application version
-        shell: pwsh
-        run: |
-          $source = Get-Content main.py -Raw
-          $match = [regex]::Match($source, 'APP_VERSION\s*=\s*"(\d+\.\d+\.\d+)"')
-          if (!$match.Success) { throw 'Could not read APP_VERSION from main.py.' }
-          $tagVersion = $env:GITHUB_REF_NAME -replace '^v', ''
-          if ($tagVersion -ne $match.Groups[1].Value) { throw "Release tag $tagVersion does not match APP_VERSION $($match.Groups[1].Value)." }
-      - name: Build Windows executable
-        shell: pwsh
-        run: pyinstaller --noconfirm --clean --onefile --windowed --name NetZeroMail --collect-all cryptography --collect-all PIL --collect-all pystray --collect-all tkinterweb main.py
-      - name: Install Inno Setup
-        shell: pwsh
-        run: choco install innosetup --no-progress -y
-      - name: Build manual Windows installer
-        shell: pwsh
-        run: |
-          $version = $env:GITHUB_REF_NAME -replace '^v', ''
-          $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
-          $isccCandidates = @((Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'), (Join-Path $pf86 'Inno Setup 6\ISCC.exe'))
-          $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (!$iscc) { throw 'Inno Setup compiler was not found.' }
-          & $iscc "/DAppVersion=$version" "/DSourceExe=$((Join-Path $PWD 'dist\NetZeroMail.exe'))" 'installer\NetZeroMail.iss'
-          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed to build NetZeroMail-Setup.exe.' }
-          if (!(Test-Path 'release_output\NetZeroMail-Setup.exe')) { throw 'The manual installer was not created.' }
-          $hash = (Get-FileHash 'release_output\NetZeroMail-Setup.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          Set-Content -NoNewline -Encoding ascii 'release_output\NetZeroMail-Setup.exe.sha256' $hash
-      - name: Create updater package and checksum
-        shell: pwsh
-        run: |
-          $version = $env:GITHUB_REF_NAME -replace '^v', ''
-          $bundle = Join-Path $PWD 'release_bundle'
-          New-Item -ItemType Directory -Force -Path $bundle | Out-Null
-          Copy-Item main.py, lan_sync.py, updater.py -Destination $bundle
-          Copy-Item dist\NetZeroMail.exe -Destination $bundle
-          @{ version = $version; product = 'NetZero Mail'; update_format = 1 } | ConvertTo-Json | Set-Content -Encoding ascii (Join-Path $bundle 'update.json')
-          Compress-Archive -Path (Join-Path $bundle '*') -DestinationPath NetZeroMail_Update.zip -Force
-          $hash = (Get-FileHash NetZeroMail_Update.zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          Set-Content -NoNewline -Encoding ascii NetZeroMail_Update.zip.sha256 $hash
-      - name: Publish GitHub release (create or update)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: pwsh
-        run: |
-          $tag = $env:GITHUB_REF_NAME
-          $assets = @(
-            'NetZeroMail_Update.zip',
-            'NetZeroMail_Update.zip.sha256',
-            'dist\NetZeroMail.exe',
-            'release_output\NetZeroMail-Setup.exe',
-            'release_output\NetZeroMail-Setup.exe.sha256'
-          )
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag @assets --clobber
-            if ($LASTEXITCODE -ne 0) { throw 'Could not upload assets to the existing release.' }
-            gh release edit $tag --title "NetZero Mail $tag" --notes "Windows release. Download NetZeroMail-Setup.exe for a normal manual installation, or use NetZeroMail_Update.zip for in-app verified updates." --latest
-          } else {
-            gh release create $tag @assets --title "NetZero Mail $tag" --notes "Windows release. Download NetZeroMail-Setup.exe for a normal manual installation, or use NetZeroMail_Update.zip for in-app verified updates." --latest
-          }
-          if ($LASTEXITCODE -ne 0) { throw 'GitHub release publishing failed.' }
