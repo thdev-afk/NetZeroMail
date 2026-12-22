@@ -30,6 +30,7 @@ from email.parser import BytesParser
 from email.header import decode_header, make_header
 from email.utils import parsedate_to_datetime, make_msgid
 from tkinter import ttk, messagebox, filedialog
+from storage_tools import cleanup_safe_storage, format_bytes, get_storage_report
 
 try:
     from tkinterweb import HtmlFrame
@@ -62,6 +63,8 @@ OUTBOX_POLL_INTERVAL_MS = 20 * 1000
 OUTBOX_RETRY_BASE_SECONDS = 60
 OUTBOX_RETRY_MAX_SECONDS = 30 * 60
 COMPRESSION_CHECK_INTERVAL_MS = 30 * 1000
+STORAGE_CHECK_INTERVAL_MS = 5 * 60 * 1000
+STORAGE_AUTO_CLEAN_COOLDOWN_SECONDS = 30 * 60
 RETENTION_DAYS = 30
 
 APPDATA = Path(os.environ.get("APPDATA", Path.home()))
@@ -1809,6 +1812,10 @@ class NetZeroMailApp:
         self.update_install_button = None
         self.update_auto_var = None
         self.compression_running = False
+        self.storage_monitor_running = False
+        self.storage_last_auto_cleanup = 0.0
+        self.storage_last_report = {"volumes": [], "low": False, "auto_cleanup": False, "critical": False}
+        self.storage_button = None
         self.shutting_down = False
         self.pending_external_shutdown = False
         self.shutdown_event_handle = None
@@ -1855,6 +1862,7 @@ class NetZeroMailApp:
         self._schedule_background(45_000)
         self.root.after(750, self._poll_external_shutdown)
         self.root.after(COMPRESSION_CHECK_INTERVAL_MS, self.background_compression_check)
+        self.root.after(8_000, self._storage_monitor_tick)
         self._schedule_outbox(3_000)
         self.root.after(35_000, self._auto_update_check_tick)
 
@@ -2022,6 +2030,7 @@ class NetZeroMailApp:
             ("Contacts", self.open_contacts),
             ("LAN Sync", self.lan_settings),
             ("Updates", self.open_updates),
+            ("Storage", self.open_storage_status),
             ("Retry Outbox", lambda: self.process_outbox(force=True)),
             ("Delete", self.delete_selected),
             ("Restore", self.restore_selected),
@@ -2033,6 +2042,8 @@ class NetZeroMailApp:
             self.action_buttons.append(button)
             if label == "Updates":
                 self.updates_button = button
+            elif label == "Storage":
+                self.storage_button = button
 
         bulkbar = ttk.Frame(self.root, padding=(10, 0, 10, 6))
         bulkbar.pack(fill="x")
@@ -3859,6 +3870,136 @@ class NetZeroMailApp:
 
         threading.Thread(target=worker, daemon=True, name="NetZeroPOP3Sync").start()
 
+    def _storage_locations(self):
+        frozen = bool(getattr(sys, "frozen", False))
+        install_path = Path(sys.executable).resolve() if frozen else Path(__file__).resolve()
+        return (BASE, install_path)
+
+    @staticmethod
+    def _storage_report_text(report):
+        lines = []
+        for volume in report.get("volumes", []):
+            free = format_bytes(volume.get("free", 0))
+            total = format_bytes(volume.get("total", 0))
+            lines.append(
+                f"{volume.get('path', 'Drive')}: {free} free of {total} "
+                f"({volume.get('free_percent', 0.0):.1f}% free)"
+            )
+        if not lines:
+            lines.append("Windows did not return storage information for the application folders.")
+        if report.get("critical"):
+            lines.append("Storage is critically low.")
+        elif report.get("low"):
+            lines.append("Storage is running low.")
+        else:
+            lines.append("Storage space looks healthy.")
+        return "\n".join(lines)
+
+    def _update_storage_button(self, report):
+        self.storage_last_report = dict(report)
+        if self.storage_button is None:
+            return
+        if report.get("critical"):
+            label = "Storage: Critical"
+        elif report.get("low"):
+            label = "Storage: Low"
+        else:
+            label = "Storage"
+        try:
+            self.storage_button.config(text=label)
+        except tk.TclError:
+            pass
+
+    def open_storage_status(self):
+        report = get_storage_report(self._storage_locations())
+        self._update_storage_button(report)
+        details = self._storage_report_text(report)
+        details += (
+            "\n\nNetZero Mail can clean old rendered-email caches, abandoned update downloads, "
+            "obsolete update staging files, older rollback copies, and oversized application logs. "
+            "It will not delete email, drafts, contacts, account settings, saved credentials, or LAN pairing data."
+        )
+        if messagebox.askyesno(
+            "NetZero Mail Storage",
+            details + "\n\nRun safe storage cleanup now?",
+            parent=self.root,
+        ):
+            self._begin_storage_check(force_cleanup=True, show_result=True)
+
+    def _storage_monitor_tick(self):
+        if self.shutting_down:
+            return
+        self._begin_storage_check(force_cleanup=False, show_result=False)
+        try:
+            self.root.after(STORAGE_CHECK_INTERVAL_MS, self._storage_monitor_tick)
+        except tk.TclError:
+            pass
+
+    def _begin_storage_check(self, force_cleanup=False, show_result=False):
+        if self.shutting_down or self.storage_monitor_running:
+            return
+        self.storage_monitor_running = True
+
+        protected_paths = tuple(
+            path for path in (self.current_render_dir, self.email_full_render_dir)
+            if path is not None
+        )
+        updater_busy = bool(self.updater and self.updater.is_checking)
+        install_dir = self._storage_locations()[1].parent
+
+        def worker():
+            before = get_storage_report(self._storage_locations())
+            cleanup = {"freed_bytes": 0, "removed_count": 0, "removed_items": [], "trimmed_logs": []}
+            should_auto_clean = (
+                before.get("auto_cleanup")
+                and (time.monotonic() - self.storage_last_auto_cleanup) >= STORAGE_AUTO_CLEAN_COOLDOWN_SECONDS
+            )
+            if force_cleanup or should_auto_clean:
+                if should_auto_clean and not force_cleanup:
+                    self.storage_last_auto_cleanup = time.monotonic()
+                cleanup = cleanup_safe_storage(
+                    data_dir=BASE,
+                    render_cache=RENDER_CACHE,
+                    install_dir=install_dir,
+                    protected_paths=protected_paths,
+                    updater_busy=updater_busy,
+                )
+            after = get_storage_report(self._storage_locations())
+
+            def finish():
+                self.storage_monitor_running = False
+                if self.shutting_down:
+                    return
+                self._update_storage_button(after)
+                freed = int(cleanup.get("freed_bytes", 0))
+                if freed:
+                    message = f"Storage cleanup freed {format_bytes(freed)}."
+                    if after.get("low"):
+                        message += " Disk space is still low; remove or move other files in Windows."
+                    self.status.config(text=message)
+                elif after.get("critical"):
+                    self.status.config(text="Critical disk space: safe cleanup could not free enough space.")
+                elif after.get("low"):
+                    self.status.config(text="Low disk space detected. Safe cleanup is limited to temporary app files.")
+                if show_result:
+                    summary = self._storage_report_text(after)
+                    if freed:
+                        summary += f"\n\nSafe cleanup freed {format_bytes(freed)} across {cleanup.get('removed_count', 0)} items."
+                    else:
+                        summary += "\n\nNo eligible temporary files or old backups needed cleanup."
+                    if after.get("low"):
+                        summary += "\n\nSpace is still low. NetZero Mail did not remove personal mail or settings; free additional space using Windows Storage settings or by moving other files."
+                    messagebox.showinfo("Storage Cleanup", summary, parent=self.root)
+                if self.pending_external_shutdown:
+                    self._complete_pending_shutdown()
+
+            try:
+                self.root.after(0, finish)
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=worker, daemon=True, name="NetZeroStorageMonitor").start()
+
     def _mark_activity(self, _event=None):
         self.last_activity = time.monotonic()
 
@@ -3981,7 +4122,7 @@ class NetZeroMailApp:
     def _complete_pending_shutdown(self):
         if not self.pending_external_shutdown or self.shutting_down:
             return
-        if self.sync_running or self.outbox_running or self.compression_running or self.attachment_scan_running:
+        if self.sync_running or self.outbox_running or self.compression_running or self.attachment_scan_running or self.storage_monitor_running:
             self.status.config(text="Uninstall requested; safely finishing the current background task...")
             return
         self.exit_application(force=True)
@@ -4000,6 +4141,7 @@ class NetZeroMailApp:
                 pystray.MenuItem("Check Mail Now", lambda icon, item: self.root.after(0, lambda: self.sync_mail(background=False))),
                 pystray.MenuItem("Send Outbox Now", lambda icon, item: self.root.after(0, lambda: self.process_outbox(force=True))),
                 pystray.MenuItem("Pause / Resume Auto-Check", lambda icon, item: self.root.after(0, self.toggle_background)),
+                pystray.MenuItem("Storage Status", lambda icon, item: self.root.after(0, self.open_storage_status)),
                 pystray.MenuItem("Exit", lambda icon, item: self.root.after(0, self.exit_application)),
             )
             self.tray_icon = pystray.Icon("NetZeroMail", icon_image, APP_NAME, menu)
@@ -4030,7 +4172,7 @@ class NetZeroMailApp:
     def exit_application(self, force=False):
         if self.shutting_down:
             return
-        if self.sync_running or self.outbox_running or self.compression_running or self.attachment_scan_running:
+        if self.sync_running or self.outbox_running or self.compression_running or self.attachment_scan_running or self.storage_monitor_running:
             if force:
                 self.pending_external_shutdown = True
                 self.status.config(text="Finishing current task before closing...")
