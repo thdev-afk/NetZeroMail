@@ -31,12 +31,13 @@ class ManualInstallerManifestTests(unittest.TestCase):
         self.assertNotIn("[UninstallDelete]", active_lines)
         self.assertNotIn("%APPDATA%", active_lines.upper())
         self.assertIn("Your existing mail and settings are safe", self.script)
-        self.assertIn("UninstallDisplayVersion={#AppVersion}", self.script)
 
     def test_versioned_shortcuts_and_publisher_metadata_exist(self):
         self.assertIn('Name: "{autoprograms}\\NetZero Mail"', self.script)
         self.assertIn('Name: "{autoprograms}\\Uninstall NetZero Mail"', self.script)
         self.assertIn("VersionInfoProductVersion={#AppVersion}", self.script)
+        self.assertIn("AppVersion={#AppVersion}", self.script)
+        self.assertNotIn("UninstallDisplayVersion", self.script)
 
 
 if __name__ == "__main__":
