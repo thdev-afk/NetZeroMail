@@ -49,7 +49,7 @@ except Exception:
 
 
 APP_NAME = "NetZero Mail"
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.8.1"
 UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
 SHUTDOWN_EVENT_NAME = r"Local\NetZeroMail_1_6_Shutdown"
 POP_SERVER = "pop.netzero.com"
@@ -1752,6 +1752,12 @@ class NetZeroMailApp:
         self.root.bind_all("<MouseWheel>", self._mark_activity, add="+")
         self.root.bind_all("<Control-f>", lambda _e: (self.search_entry.focus_set(), "break"))
         self.root.bind_all("<Control-n>", lambda _e: (self.compose(), "break"))
+        self.root.bind_all("<Control-r>", lambda _e: (self.sync_mail(background=False), "break"))
+        for shortcut_index, shortcut_folder in enumerate(("inbox", "outbox", "sent", "trash", "saved"), start=1):
+            self.root.bind_all(
+                f"<Control-Key-{shortcut_index}>",
+                lambda _e, folder=shortcut_folder: (self.change_folder(folder), "break"),
+            )
         self.root.bind_all("<Delete>", lambda _e: (self.delete_selected(), "break"))
         self.root.bind_all("<Escape>", lambda _e: (self.clear_checked(), "break"))
         self._start_tray_icon()
@@ -2948,18 +2954,21 @@ class NetZeroMailApp:
         # Retain checks for other folders, but remove IDs that no longer exist.
         all_ids = set(self.storage.data["messages"].keys())
         self.checked_uids.intersection_update(all_ids)
-        counts = {
-            "inbox": len(self.storage.list_messages("inbox")),
-            "outbox": len(self.storage.list_messages("outbox")),
-            "sent": len(self.storage.list_messages("sent")),
-            "trash": len(self.storage.list_messages("trash")),
-            "saved": len(self.storage.list_messages("saved")),
+        folder_labels = {
+            "inbox": "Inbox",
+            "outbox": "Outbox",
+            "sent": "Sent",
+            "trash": "Deleted",
+            "saved": "Saved Archive",
         }
-        self.folder_buttons["inbox"].config(text=f"Inbox ({counts['inbox']})")
-        self.folder_buttons["outbox"].config(text=f"Outbox ({counts['outbox']})")
-        self.folder_buttons["sent"].config(text=f"Sent ({counts['sent']})")
-        self.folder_buttons["trash"].config(text=f"Deleted ({counts['trash']})")
-        self.folder_buttons["saved"].config(text=f"Saved Archive ({counts['saved']})")
+        for folder, label in folder_labels.items():
+            folder_rows = self.storage.list_messages(folder)
+            total = len(folder_rows)
+            unread = sum(1 for _uidl, info in folder_rows if not bool(info.get("is_read", True)))
+            count_text = str(total)
+            if unread:
+                count_text += f" • {unread} unread"
+            self.folder_buttons[folder].config(text=f"{label} ({count_text})")
         self._update_footer(visible_count)
 
     def _update_footer(self, visible_count=None):
