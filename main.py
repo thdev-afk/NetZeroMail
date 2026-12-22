@@ -1811,6 +1811,11 @@ class NetZeroMailApp:
         self.update_status_label = None
         self.update_install_button = None
         self.update_auto_var = None
+        self.update_progress_bar = None
+        self.update_percent_label = None
+        self.update_progress_phase = "idle"
+        self.update_progress_value = 0.0
+        self.update_progress_running = False
         self.compression_running = False
         self.storage_monitor_running = False
         self.storage_last_auto_cleanup = 0.0
@@ -1841,6 +1846,7 @@ class NetZeroMailApp:
         self._setup_style()
         self._build_ui()
         self._initialize_updater()
+        self.root.after(1600, self._show_update_completion_notice)
         self.root.protocol("WM_DELETE_WINDOW", self.close_app)
         self.root.bind_all("<Any-KeyPress>", self._mark_activity, add="+")
         self.root.bind_all("<Any-ButtonPress>", self._mark_activity, add="+")
@@ -1882,6 +1888,7 @@ class NetZeroMailApp:
                 frozen=frozen,
                 executable=executable,
                 on_result=self._on_update_result,
+                on_progress=self._on_update_progress,
             )
             self._apply_update_result(self.updater.last_result, quiet=True)
         except Exception as exc:
@@ -1903,6 +1910,102 @@ class NetZeroMailApp:
         except tk.TclError:
             pass
 
+    def _on_update_progress(self, progress):
+        try:
+            self.root.after(0, lambda value=dict(progress): self._apply_update_progress(value))
+        except tk.TclError:
+            pass
+
+    def _apply_update_progress(self, progress):
+        status = str(progress.get("status", self.update_status_text))
+        phase = str(progress.get("phase", "working"))
+        percent = progress.get("percent")
+        self.update_status_text = status
+        self.update_progress_phase = phase
+        try:
+            self.update_progress_value = None if percent is None else max(0.0, min(100.0, float(percent)))
+        except (TypeError, ValueError):
+            self.update_progress_value = None
+
+        if self.update_status_label is not None:
+            try:
+                self.update_status_label.config(text=status)
+            except tk.TclError:
+                self.update_status_label = None
+
+        if self.update_progress_bar is not None:
+            try:
+                if self.update_progress_value is None:
+                    self.update_progress_bar.stop()
+                    self.update_progress_bar.configure(mode="indeterminate")
+                    if not self.update_progress_running:
+                        self.update_progress_bar.start(12)
+                        self.update_progress_running = True
+                else:
+                    self.update_progress_bar.stop()
+                    self.update_progress_running = False
+                    self.update_progress_bar.configure(
+                        mode="determinate", maximum=100,
+                        value=self.update_progress_value,
+                    )
+            except tk.TclError:
+                self.update_progress_bar = None
+
+        if self.update_percent_label is not None:
+            try:
+                label = f"{self.update_progress_value:.0f}%" if self.update_progress_value is not None else "Working..."
+                self.update_percent_label.config(text=label)
+            except tk.TclError:
+                self.update_percent_label = None
+
+        if phase not in ("idle", "complete", "ready") and hasattr(self, "status"):
+            try:
+                self.status.config(text=status[:150])
+            except tk.TclError:
+                pass
+
+    def _show_update_completion_notice(self, retries=0):
+        """Show a one-time success notice only after the newly installed version starts."""
+        status_file = BASE / "updates" / "update-status.json"
+        try:
+            if not status_file.is_file():
+                return
+            state = json.loads(status_file.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, TypeError):
+            return
+
+        if not state.get("installed") or str(state.get("version", "")) != APP_VERSION:
+            return
+        # The helper records "started" immediately after launching this process.
+        # Retry briefly to avoid racing that final status write.
+        if state.get("restart") != "started":
+            if retries < 12 and not self.shutting_down:
+                self.root.after(500, lambda: self._show_update_completion_notice(retries + 1))
+            return
+        if state.get("confirmation_shown"):
+            return
+
+        status = f"Update complete. NetZero Mail {APP_VERSION} is now running."
+        try:
+            messagebox.showinfo(
+                "NetZero Mail Updated",
+                f"NetZero Mail was updated successfully.\\n\\nYou are now running version {APP_VERSION}.",
+                parent=self.root,
+            )
+        except tk.TclError:
+            return
+
+        # Mark the notice after it has been shown, using an atomic replacement.
+        try:
+            state["confirmation_shown"] = True
+            state["confirmed_at"] = datetime.now(timezone.utc).isoformat()
+            temporary = status_file.with_suffix(".json.tmp")
+            temporary.write_text(json.dumps(state, indent=2), encoding="utf-8")
+            os.replace(temporary, status_file)
+        except OSError:
+            pass
+        self._apply_update_progress({"phase": "complete", "status": status, "percent": 100})
+
     def _apply_update_result(self, result, quiet=False):
         self.update_status_text = str(result.get("status", "Update check finished."))
         ready = bool(result.get("ready"))
@@ -1918,6 +2021,24 @@ class NetZeroMailApp:
                 self.update_install_button.config(state="normal" if ready else "disabled")
             except tk.TclError:
                 self.update_install_button = None
+        if ready:
+            self._apply_update_progress({
+                "phase": "ready",
+                "status": self.update_status_text,
+                "percent": 100,
+            })
+        elif result.get("error"):
+            self._apply_update_progress({
+                "phase": "error",
+                "status": self.update_status_text,
+                "percent": None,
+            })
+        elif "up to date" in self.update_status_text.lower():
+            self._apply_update_progress({
+                "phase": "complete",
+                "status": self.update_status_text,
+                "percent": 100,
+            })
         if ready and not quiet and not self.shutting_down:
             version = result.get("version", "new version")
             try:
@@ -1937,16 +2058,32 @@ class NetZeroMailApp:
         window = tk.Toplevel(self.root)
         self.update_window = window
         window.title("NetZero Mail Updates")
-        window.geometry("500x250")
+        window.geometry("520x300")
         window.resizable(False, False)
         window.transient(self.root)
         frame = ttk.Frame(window, padding=18)
         frame.pack(fill="both", expand=True)
         ttk.Label(frame, text=f"NetZero Mail {APP_VERSION}", font=("Segoe UI", 15, "bold")).pack(anchor="w")
         ttk.Label(frame, text="Updates are checked in the background every 6 hours. Downloads are staged separately from your mail and settings.", wraplength=450).pack(anchor="w", pady=(6, 12))
-        self.update_status_label = ttk.Label(frame, text=self.update_status_text, wraplength=450, justify="left")
-        self.update_status_label.pack(fill="x", anchor="w", pady=(0, 12))
+        self.update_status_label = ttk.Label(frame, text=self.update_status_text, wraplength=470, justify="left")
+        self.update_status_label.pack(fill="x", anchor="w", pady=(0, 8))
+        progress_row = ttk.Frame(frame)
+        progress_row.pack(fill="x", pady=(0, 12))
+        self.update_progress_bar = ttk.Progressbar(
+            progress_row,
+            mode="determinate",
+            maximum=100,
+            value=self.update_progress_value or 0,
+        )
+        self.update_progress_bar.pack(side="left", fill="x", expand=True)
+        self.update_percent_label = ttk.Label(progress_row, text="0%", width=7, anchor="e")
+        self.update_percent_label.pack(side="right", padx=(10, 0))
         self.update_auto_var = tk.BooleanVar(value=self.auto_updates_enabled)
+        self._apply_update_progress({
+            "phase": self.update_progress_phase,
+            "status": self.update_status_text,
+            "percent": self.update_progress_value,
+        })
 
         def save_auto_setting():
             self.auto_updates_enabled = bool(self.update_auto_var.get())
@@ -1963,10 +2100,18 @@ class NetZeroMailApp:
         window.protocol("WM_DELETE_WINDOW", self._close_updates_window)
 
     def _close_updates_window(self):
+        if self.update_progress_bar is not None:
+            try:
+                self.update_progress_bar.stop()
+            except tk.TclError:
+                pass
+        self.update_progress_running = False
         self.update_window = None
         self.update_status_label = None
         self.update_install_button = None
         self.update_auto_var = None
+        self.update_progress_bar = None
+        self.update_percent_label = None
 
     def check_updates_now(self):
         if self.updater is None:
@@ -1975,9 +2120,11 @@ class NetZeroMailApp:
             return
         if not self.updater.check_async(force=True):
             self.update_status_text = "An update check is already running."
+            self._apply_update_progress({"phase": "checking", "status": self.update_status_text, "percent": None})
             self._apply_update_result({"status": self.update_status_text, "ready": self.updater.has_staged_update})
         else:
             self.update_status_text = "Checking GitHub for a stable release..."
+            self._apply_update_progress({"phase": "checking", "status": self.update_status_text, "percent": None})
             self._apply_update_result({"status": self.update_status_text, "ready": self.updater.has_staged_update})
 
     def install_staged_update(self):
@@ -1999,6 +2146,11 @@ class NetZeroMailApp:
                 return
             self._update_install_scheduled = True
             self.update_status_text = detail
+            self._apply_update_progress({
+                "phase": "installing",
+                "status": f"Closing NetZero Mail and installing version {version}...",
+                "percent": None,
+            })
             self._apply_update_result({"status": detail, "ready": False})
             self.exit_application(force=True)
 
