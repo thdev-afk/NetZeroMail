@@ -78,6 +78,18 @@ Filename: "{app}\NetZeroMail.exe"; Description: "Launch NetZero Mail"; Flags: po
 var
   DataSafetyPage: TOutputMsgWizardPage;
 
+procedure InitializeWizard;
+begin
+  DataSafetyPage := CreateOutputMsgPage(
+    wpWelcome,
+    'Your existing mail and settings are safe',
+    'This installer updates the NetZero Mail program only.',
+    'Your mailbox, contacts, account settings, saved credentials, LAN pairing key, and update history stay in your separate Windows application-data folder.' + #13#10 + #13#10 +
+    'The installer does not move or delete that data when installing, upgrading, or uninstalling NetZero Mail.' + #13#10 + #13#10 +
+    'Close NetZero Mail before continuing. Setup will detect an open app and ask you to close it rather than force-closing it.'
+  );
+end;
+
 function GetUninstallerExecutable(const UninstallCommand: string): string;
 var
   Value: string;
