@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import ipaddress
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -23,6 +24,11 @@ def parse_report(body: str) -> list[str]:
             continue
         domain = normalize_domain(line[2:].strip())
         if domain:
+            try:
+                ipaddress.ip_address(domain)
+                continue
+            except ValueError:
+                pass
             domains.add(domain)
         if len(domains) >= 10:
             break
@@ -44,6 +50,11 @@ def update_feed(path: Path, domains: list[str], timestamp: str) -> int:
             continue
         domain = normalize_domain(item.get("domain", ""))
         if domain:
+            try:
+                ipaddress.ip_address(domain)
+                continue
+            except ValueError:
+                pass
             rows[domain] = {
                 "domain": domain,
                 "status": "unverified",
