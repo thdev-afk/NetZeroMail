@@ -806,6 +806,165 @@ def scan_file_with_defender(path: Path, timeout_seconds=180):
     return "error", output or f"Microsoft Defender returned exit code {result.returncode}."
 
 
+
+def attachment_set_fingerprint(msg) -> str:
+    """Hash attachment names and contents so old LAN verdicts cannot bless changed files."""
+    entries = []
+    for filename, part in get_attachments(msg):
+        safe_name = safe_attachment_name(filename).casefold()
+        payload = attachment_payload(part)
+        entries.append((safe_name, hashlib.sha256(payload).hexdigest()))
+    entries.sort()
+    digest = hashlib.sha256()
+    for name, content_hash in entries:
+        digest.update(name.encode("utf-8", errors="replace"))
+        digest.update(b"\\0")
+        digest.update(content_hash.encode("ascii"))
+        digest.update(b"\\n")
+    return digest.hexdigest() if entries else ""
+
+
+def sanitize_attachment_scan_record(record: dict) -> dict:
+    """Keep only portable verdict metadata; never sync a local filesystem path."""
+    if not isinstance(record, dict):
+        return {"status": "pending", "items": []}
+    allowed_statuses = {"pending", "scanning", "clean", "flagged", "inconclusive", "unavailable", "none"}
+    status = str(record.get("status", "pending")).lower()
+    if status not in allowed_statuses:
+        status = "inconclusive"
+    fingerprint = str(record.get("attachment_set_sha256", ""))
+    if fingerprint and not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        fingerprint = ""
+    result = {
+        "status": status,
+        "scanner": str(record.get("scanner", "Microsoft Defender Antivirus"))[:100],
+        "checked_at": str(record.get("checked_at", ""))[:80],
+        "started_at": str(record.get("started_at", ""))[:80],
+        "attachment_set_sha256": fingerprint,
+        "items": [],
+    }
+    raw_items = record.get("items", [])
+    for item in (raw_items[:100] if isinstance(raw_items, list) else []):
+        if not isinstance(item, dict):
+            continue
+        item_status = str(item.get("status", "inconclusive")).lower()
+        if item_status not in {"clean", "flagged", "inconclusive", "unavailable"}:
+            item_status = "inconclusive"
+        item_hash = str(item.get("sha256", ""))
+        if item_hash and not re.fullmatch(r"[0-9a-f]{64}", item_hash):
+            item_hash = ""
+        warnings = item.get("warnings", [])
+        result["items"].append({
+            "name": safe_attachment_name(item.get("name", "attachment")),
+            "status": item_status,
+            "sha256": item_hash,
+            "detail": str(item.get("detail", ""))[:700],
+            "warnings": [str(value)[:240] for value in warnings[:12]] if isinstance(warnings, list) else [],
+        })
+    if record.get("detail"):
+        result["detail"] = str(record.get("detail"))[:700]
+    return result
+
+
+def scan_attachment_with_defender(filename: str, part):
+    """Scan a temporary local copy with Defender; do not upload it to a scanning website."""
+    safe_name = safe_attachment_name(filename)
+    payload = attachment_payload(part)
+    content_hash = hashlib.sha256(payload).hexdigest() if payload else ""
+    risk, warnings = inspect_attachment(safe_name, part)
+
+    if not payload:
+        return {
+            "name": safe_name, "status": "inconclusive",
+            "detail": "The attachment payload was empty or could not be decoded.",
+            "sha256": content_hash, "warnings": warnings,
+        }
+    if risk == "critical":
+        return {
+            "name": safe_name, "status": "flagged",
+            "detail": "A known antivirus test signature was detected by NetZero Mail's local safety check.",
+            "sha256": content_hash, "warnings": warnings,
+        }
+
+    QUARANTINE.mkdir(parents=True, exist_ok=True)
+    stage = QUARANTINE / ("incoming_scan_" + uuid.uuid4().hex + "_" + safe_name[:90])
+    try:
+        stage.write_bytes(payload)
+        scan_status, detail = scan_file_with_defender(stage)
+
+        if scan_status in ("flagged", "error"):
+            # A detection or an incomplete scan is never treated as clean.
+            # Keep the staged bytes isolated locally for review; only the verdict
+            # metadata (not this path or file) is sent to LAN peers.
+            blocked = QUARANTINE / ("blocked_" + uuid.uuid4().hex + "_" + safe_name[:90] + ".blocked")
+            try:
+                if stage.exists():
+                    os.replace(stage, blocked)
+            except OSError:
+                try:
+                    stage.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            status = "flagged" if scan_status == "flagged" else "inconclusive"
+            return {
+                "name": safe_name, "status": status,
+                "detail": str(detail or "The local antivirus scan did not complete.")[:700],
+                "sha256": content_hash, "warnings": warnings,
+            }
+
+        try:
+            stage.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        return {
+            "name": safe_name,
+            "status": "unavailable" if scan_status == "unavailable" else "clean",
+            "detail": str(detail or "")[:700],
+            "sha256": content_hash, "warnings": warnings,
+        }
+    except Exception as exc:
+        try:
+            if stage.exists():
+                blocked = QUARANTINE / ("blocked_" + uuid.uuid4().hex + "_" + safe_name[:90] + ".blocked")
+                os.replace(stage, blocked)
+        except OSError:
+            try:
+                stage.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return {
+            "name": safe_name, "status": "inconclusive",
+            "detail": f"Could not complete local antivirus scan: {exc}"[:700],
+            "sha256": content_hash, "warnings": warnings,
+        }
+
+
+def scan_message_attachments_with_defender(msg):
+    """Return portable per-attachment scan metadata for the encrypted LAN mailbox sync."""
+    attachments = get_attachments(msg)
+    fingerprint = attachment_set_fingerprint(msg)
+    items = [scan_attachment_with_defender(name, part) for name, part in attachments]
+    statuses = [item.get("status") for item in items]
+    if not items:
+        overall = "none"
+    elif "flagged" in statuses:
+        overall = "flagged"
+    elif "inconclusive" in statuses:
+        overall = "inconclusive"
+    elif "unavailable" in statuses:
+        overall = "unavailable"
+    else:
+        overall = "clean"
+    return sanitize_attachment_scan_record({
+        "status": overall,
+        "scanner": "Microsoft Defender Antivirus",
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "attachment_set_sha256": fingerprint,
+        "items": items,
+    })
+
+
 def sanitize_inline_css(value: str) -> str:
     """Keep basic presentation styles while removing resource/script-capable CSS."""
     allowed = {
@@ -1223,6 +1382,10 @@ class MailStorage:
                 "compression_optimized": False,
                 "is_read": False,
                 "starred": False,
+                "attachment_scan": {
+                    "status": "pending" if get_attachments(msg) else "none",
+                    "items": [],
+                },
             }
             self.save()
             return True
@@ -1245,6 +1408,10 @@ class MailStorage:
                 "sender": decode_header_text(msg.get("From", "")),
                 "date": get_email_date(msg),
                 "compression_optimized": False,
+                "attachment_scan": {
+                    "status": "pending" if get_attachments(msg) else "none",
+                    "items": [],
+                },
             })
             self.save()
             return True
@@ -1378,6 +1545,19 @@ class MailStorage:
                 except OSError:
                     pass
                 raise
+            return True
+
+    def set_attachment_scan(self, uidl: str, result: dict):
+        """Save a portable verdict; the encrypted LAN manifest shares this metadata."""
+        with STORAGE_LOCK:
+            self.reload()
+            info = self.data["messages"].get(uidl)
+            if not info:
+                return False
+            info["attachment_scan"] = sanitize_attachment_scan_record(result)
+            # Keep content_updated_at unchanged: only message metadata changed.
+            info["updated_at"] = datetime.now(timezone.utc).isoformat()
+            self.save()
             return True
 
     def set_read(self, uidl: str, is_read: bool):
@@ -1839,6 +2019,8 @@ class NetZeroMailApp:
         self.email_full_render_dir = None
         self.attachment_scan_running = False
         self.current_email_msg = None
+        self.current_email_privacy_note = ""
+        self.current_attachment_base_summary = ""
         self.current_render_dir = None
         self.current_html_source = ""
         self.last_activity = time.monotonic()
@@ -1847,6 +2029,8 @@ class NetZeroMailApp:
         self._build_ui()
         self._initialize_updater()
         self.root.after(1600, self._show_update_completion_notice)
+        self.root.after(3500, self._start_pending_attachment_scans)
+        self.root.after(60_000, self._attachment_scan_heartbeat)
         self.root.protocol("WM_DELETE_WINDOW", self.close_app)
         self.root.bind_all("<Any-KeyPress>", self._mark_activity, add="+")
         self.root.bind_all("<Any-ButtonPress>", self._mark_activity, add="+")
@@ -2642,6 +2826,7 @@ class NetZeroMailApp:
                 return
             self.storage.reload()
             self.refresh_list()
+            self._start_pending_attachment_scans()
             if self.lan_manager is not None:
                 self.lan_manager.notify_local_change()
         try:
@@ -3376,18 +3561,25 @@ class NetZeroMailApp:
             for name, part in attachments:
                 risk, issues = inspect_attachment(name, part)
                 if issues:
-                    warnings.append(f"{name}: " + " ".join(issues))
+                    warnings.append(f"{safe_attachment_name(name)}: " + " ".join(issues))
             if warnings:
-                summary = f"{len(attachments)} attachment(s); SECURITY WARNINGS: " + " | ".join(warnings[:4])
+                summary = f"{len(attachments)} attachment(s); filename/content warnings: " + " | ".join(warnings[:4])
+            elif attachments:
+                summary = f"{len(attachments)} attachment(s); basic filename and file-signature checks found no obvious warning."
             else:
-                summary = f"{len(attachments)} attachment(s); basic filename and signature checks found no obvious warning. This is not a full antivirus scan."
+                summary = "No attachments."
             if self.current_html_source and self.html_view is None:
                 privacy_note = "HTML viewer unavailable; displaying plain-text fallback."
             elif self.current_html_source:
                 privacy_note = "Remote images blocked; inline images may display."
             else:
                 privacy_note = "Plain-text email."
-            self.preview_notice.config(text=privacy_note + " " + summary)
+            self.current_email_privacy_note = privacy_note
+            self.current_attachment_base_summary = summary
+            scan_summary = self._attachment_scan_summary(attachments, info, msg)
+            self.preview_notice.config(
+                text=" ".join(value for value in (privacy_note, summary, scan_summary) if value)
+            )
             self._render_current_email(allow_remote_images=False)
             self.open_email_full_window(uidl, msg)
             if self.current_folder == "inbox" and not bool(info.get("is_read", True)):
@@ -3640,6 +3832,25 @@ class NetZeroMailApp:
             attachments = get_attachments(msg)
             if not attachments:
                 messagebox.showinfo("Attachments", "This email has no attachments.", parent=self.root)
+                return
+
+            message_info = self.storage.data.get("messages", {}).get(self.selected_uidl, {})
+            cached_scan = message_info.get("attachment_scan", {})
+            if (isinstance(cached_scan, dict)
+                    and cached_scan.get("status") == "flagged"
+                    and cached_scan.get("attachment_set_sha256") == attachment_set_fingerprint(msg)):
+                flagged_names = [
+                    item.get("name", "attachment")
+                    for item in cached_scan.get("items", [])
+                    if isinstance(item, dict) and item.get("status") == "flagged"
+                ]
+                messagebox.showerror(
+                    "Attachment blocked",
+                    "The automatic local antivirus scan reported a possible threat"
+                    + (": " + ", ".join(flagged_names) if flagged_names else "")
+                    + ". The attachment will not be saved.",
+                    parent=self.root,
+                )
                 return
 
             reports = []
@@ -3930,6 +4141,198 @@ class NetZeroMailApp:
         except tk.TclError:
             self.background_job_id = None
 
+    def _attachment_scan_summary(self, attachments, info, message=None):
+        if not attachments:
+            return ""
+        record = (info or {}).get("attachment_scan", {})
+        if not isinstance(record, dict):
+            record = {"status": str(record or "pending")}
+        state = str(record.get("status", "pending")).lower()
+        fingerprint = record.get("attachment_set_sha256", "")
+        if message is not None and fingerprint != attachment_set_fingerprint(message):
+            return "Attachment data changed; a fresh local antivirus scan is queued."
+        if state == "clean":
+            return "Local Microsoft Defender scan completed with no reported detection; the verdict syncs to paired LAN computers."
+        if state == "flagged":
+            return "BLOCKED: local antivirus reported a possible threat. Do not open or save this attachment."
+        if state == "inconclusive":
+            return "NOT CLEARED: local antivirus could not complete the scan. Do not open this attachment."
+        if state == "unavailable":
+            return "UNVERIFIED: Microsoft Defender's on-demand scanner was unavailable; no cloud upload was attempted."
+        if state == "scanning":
+            return "Local antivirus scan is running quietly in the background."
+        return "Automatic local antivirus scan is queued."
+
+    def _attachment_scan_heartbeat(self):
+        if self.shutting_down:
+            return
+        self._start_pending_attachment_scans()
+        try:
+            self.root.after(60_000, self._attachment_scan_heartbeat)
+        except tk.TclError:
+            pass
+
+    def _start_pending_attachment_scans(self):
+        """Scan received attachments locally, then sync only their verdict metadata over LAN."""
+        if (self.shutting_down or self.sync_running or self.compression_running
+                or self.attachment_scan_running):
+            return False
+
+        candidates = []
+        try:
+            self.storage.reload()
+            scanner_available = find_defender_cli() is not None
+            folder_map = {"inbox": INBOX, "trash": TRASH, "saved": SAVED}
+            now = datetime.now(timezone.utc)
+            for folder_name, folder_path in folder_map.items():
+                for uidl, info in self.storage.list_messages(folder_name):
+                    path = message_path(uidl, folder_path)
+                    if not path.is_file():
+                        continue
+                    try:
+                        msg = load_compressed_message(path)
+                        attachments = get_attachments(msg)
+                        if not attachments:
+                            continue
+                        fingerprint = attachment_set_fingerprint(msg)
+                    except Exception:
+                        continue
+
+                    record = info.get("attachment_scan", {})
+                    if not isinstance(record, dict):
+                        record = {"status": str(record or "pending")}
+                    state = str(record.get("status", "pending")).lower()
+                    same_content = bool(fingerprint and record.get("attachment_set_sha256") == fingerprint)
+
+                    if same_content and state in {"clean", "flagged", "inconclusive"}:
+                        continue
+                    if same_content and state == "unavailable" and not scanner_available:
+                        continue
+                    if same_content and state == "scanning":
+                        started = record.get("started_at")
+                        try:
+                            age = (now - datetime.fromisoformat(started)).total_seconds()
+                        except (TypeError, ValueError):
+                            age = 999999
+                        if age < 15 * 60:
+                            continue
+
+                    candidates.append((uidl, path, fingerprint))
+                    if len(candidates) >= 6:
+                        break
+                if len(candidates) >= 6:
+                    break
+
+            if not candidates:
+                return False
+
+            self.attachment_scan_running = True
+            started_at = now.isoformat()
+            for uidl, _path, fingerprint in candidates:
+                self.storage.set_attachment_scan(uidl, {
+                    "status": "scanning",
+                    "scanner": "Microsoft Defender Antivirus",
+                    "started_at": started_at,
+                    "attachment_set_sha256": fingerprint,
+                    "items": [],
+                })
+            self._notify_lan_change()
+            self.status.config(
+                text=f"Quietly checking attachments locally with antivirus ({len(candidates)} email(s))..."
+            )
+        except Exception as exc:
+            self.attachment_scan_running = False
+            try:
+                self.status.config(text=f"Could not start attachment security checks: {str(exc)[:150]}")
+            except tk.TclError:
+                pass
+            return False
+
+        def worker():
+            completed = []
+            for index, (uidl, path, candidate_fingerprint) in enumerate(candidates, start=1):
+                try:
+                    msg = load_compressed_message(path)
+                    result = scan_message_attachments_with_defender(msg)
+                except Exception as exc:
+                    result = {
+                        "status": "inconclusive",
+                        "scanner": "Microsoft Defender Antivirus",
+                        "checked_at": datetime.now(timezone.utc).isoformat(),
+                        "attachment_set_sha256": candidate_fingerprint,
+                        "items": [],
+                        "detail": f"Could not read the stored email for scanning: {exc}"[:500],
+                    }
+                try:
+                    self.storage.set_attachment_scan(uidl, result)
+                except Exception:
+                    logging.exception("Could not save attachment scan verdict for %s", uidl[:24])
+                completed.append(result)
+                try:
+                    self.root.after(
+                        0,
+                        lambda i=index, total=len(candidates):
+                            self.status.config(text=f"Local antivirus checking attachments: email {i} of {total}...")
+                    )
+                except tk.TclError:
+                    pass
+
+            def finish():
+                self.attachment_scan_running = False
+                self.storage.reload()
+                # The existing encrypted LAN manifest carries each email's scan verdict.
+                self._notify_lan_change()
+
+                if self.selected_uidl and self.current_email_msg is not None:
+                    current_info = self.storage.data.get("messages", {}).get(self.selected_uidl, {})
+                    current_attachments = get_attachments(self.current_email_msg)
+                    self.preview_notice.config(
+                        text=" ".join(value for value in (
+                            self.current_email_privacy_note,
+                            self.current_attachment_base_summary,
+                            self._attachment_scan_summary(
+                                current_attachments, current_info, self.current_email_msg
+                            ),
+                        ) if value)
+                    )
+
+                counts = {}
+                for result in completed:
+                    status = result.get("status", "inconclusive")
+                    counts[status] = counts.get(status, 0) + 1
+                if counts.get("flagged"):
+                    self.status.config(
+                        text=f"Antivirus scan finished: {counts['flagged']} email(s) have a possible threat; affected files were kept isolated."
+                    )
+                elif counts.get("inconclusive"):
+                    self.status.config(
+                        text=f"Antivirus scan finished: {counts['inconclusive']} email(s) could not be cleared. Do not open their attachments."
+                    )
+                elif counts.get("unavailable"):
+                    self.status.config(
+                        text=f"Attachment check finished, but Microsoft Defender was unavailable for {counts['unavailable']} email(s); those attachments remain unverified."
+                    )
+                else:
+                    self.status.config(
+                        text=f"Local antivirus scan finished for {len(completed)} email(s); results are syncing to paired LAN computers."
+                    )
+
+                if self.pending_external_shutdown:
+                    self._complete_pending_shutdown()
+                else:
+                    try:
+                        self.root.after(3000, self._start_pending_attachment_scans)
+                    except tk.TclError:
+                        pass
+
+            try:
+                self.root.after(0, finish)
+            except tk.TclError:
+                self.attachment_scan_running = False
+
+        threading.Thread(target=worker, daemon=True, name="NetZeroAttachmentAutoScan").start()
+        return True
+
     def sync_mail(self, background=False):
         if self.shutting_down or not self.account or self.sync_running:
             return
@@ -4006,6 +4409,7 @@ class NetZeroMailApp:
                 self._set_controls_enabled(True)
                 self.storage.reload()
                 self.refresh_list()
+                self._start_pending_attachment_scans()
                 if ok:
                     self.retry_delay_ms = CHECK_INTERVAL_MS
                     self.status.config(text=detail)
