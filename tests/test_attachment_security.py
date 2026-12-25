@@ -70,6 +70,62 @@ class LocalAttachmentScanTests(unittest.TestCase):
             scan.assert_not_called()
             self.assertEqual(list(Path(temp).iterdir()), [])
 
+    def test_defender_exit_zero_is_clean_when_staged_file_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "sample.bin"
+            path.write_bytes(b"safe test bytes")
+            completed = mock.Mock(returncode=0, stdout="", stderr="")
+            with mock.patch.object(main, "find_defender_cli", return_value=Path(temp) / "MpCmdRun.exe"):
+                with mock.patch.object(main.subprocess, "run", return_value=completed) as run:
+                    status, detail = main.scan_file_with_defender(path)
+            self.assertEqual(status, "clean")
+            self.assertIn("no reported detection", detail)
+            args = run.call_args.args[0]
+            self.assertNotIn("-DisableRemediation", args)
+            self.assertEqual(run.call_args.kwargs["cwd"], temp)
+
+    def test_defender_removed_staged_file_is_flagged_even_with_exit_zero(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "sample.bin"
+            path.write_bytes(b"test data")
+            def remove_staged_file(command, **kwargs):
+                Path(command[-1]).unlink()
+                return mock.Mock(returncode=0, stdout="Scan completed.", stderr="")
+            with mock.patch.object(main, "find_defender_cli", return_value=Path(temp) / "MpCmdRun.exe"):
+                with mock.patch.object(main.subprocess, "run", side_effect=remove_staged_file):
+                    status, detail = main.scan_file_with_defender(path)
+            self.assertEqual(status, "flagged")
+            self.assertIn("removed or changed", detail)
+
+    def test_defender_threats_found_output_variants_are_flagged(self):
+        samples = (
+            "Threat(s) Found: 1",
+            "Found 1 threat",
+            "Threats detected: Trojan.Sample",
+            "Threat Name: TestThreat",
+        )
+        for output in samples:
+            with self.subTest(output=output):
+                with tempfile.TemporaryDirectory() as temp:
+                    path = Path(temp) / "sample.bin"
+                    path.write_bytes(b"test data")
+                    completed = mock.Mock(returncode=2, stdout=output, stderr="")
+                    with mock.patch.object(main, "find_defender_cli", return_value=Path(temp) / "MpCmdRun.exe"):
+                        with mock.patch.object(main.subprocess, "run", return_value=completed):
+                            status, _detail = main.scan_file_with_defender(path)
+                    self.assertEqual(status, "flagged")
+
+    def test_defender_exit_two_without_detection_stays_inconclusive(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "sample.bin"
+            path.write_bytes(b"test data")
+            completed = mock.Mock(returncode=2, stdout="Access is denied. Scan failed.", stderr="")
+            with mock.patch.object(main, "find_defender_cli", return_value=Path(temp) / "MpCmdRun.exe"):
+                with mock.patch.object(main.subprocess, "run", return_value=completed):
+                    status, detail = main.scan_file_with_defender(path)
+            self.assertEqual(status, "error")
+            self.assertIn("Access is denied", detail)
+
     def test_attachment_fingerprint_changes_when_bytes_change(self):
         first, _part = self.make_part(b"first")
         second, _part2 = self.make_part(b"second")

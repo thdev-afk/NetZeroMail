@@ -761,50 +761,124 @@ def find_defender_cli():
     """Find the newest installed Microsoft Defender command-line scanner."""
     if os.name != "nt":
         return None
-    program_data = Path(os.environ.get("ProgramData", r"C:\\ProgramData"))
+
+    program_data = Path(os.environ.get("ProgramData", r"C:\ProgramData"))
     platform_dir = program_data / "Microsoft" / "Windows Defender" / "Platform"
-    candidates = sorted(platform_dir.glob("*/MpCmdRun.exe"), reverse=True)
-    fallback = Path(os.environ.get("ProgramFiles", r"C:\\Program Files")) / "Windows Defender" / "MpCmdRun.exe"
-    candidates.append(fallback)
-    return next((path for path in candidates if path.is_file()), None)
+    candidates = list(platform_dir.glob("*/MpCmdRun.exe"))
+
+    # Compare platform version numbers numerically. Lexical sorting can select
+    # an older engine when version components have different digit lengths.
+    def version_key(path):
+        return tuple(int(value) for value in re.findall(r"\d+", path.parent.name))
+
+    candidates.sort(key=version_key, reverse=True)
+    program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+    candidates.append(program_files / "Windows Defender" / "MpCmdRun.exe")
+    program_files_x86 = os.environ.get("ProgramFiles(x86)")
+    if program_files_x86:
+        candidates.append(Path(program_files_x86) / "Windows Defender" / "MpCmdRun.exe")
+
+    seen = set()
+    for candidate in candidates:
+        key = os.path.normcase(str(candidate))
+        if key in seen:
+            continue
+        seen.add(key)
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _defender_output_indicates_detection(output):
+    """Recognize common Defender output variants without treating errors as clean."""
+    text = re.sub(r"[\r\n\t]+", " ", str(output or "")).casefold()
+    count_match = re.search(
+        r"\b(?:threats?|malware|viruses?)(?:\s*\(s\))?\s+found\s*[:=]?\s*(\d+)\b",
+        text,
+    )
+    if count_match:
+        return int(count_match.group(1)) > 0
+
+    no_threat_report = any(marker in text for marker in (
+        "zero threats", "no threats", "no threat found", "no threats found",
+        "zero malware", "no malware", "no malware found",
+        "zero viruses", "no viruses", "no virus found", "no viruses found",
+    ))
+    if no_threat_report:
+        return False
+
+    patterns = (
+        r"\b(?:threat|malware|virus)(?:s|\s*\(s\))?\s+(?:found|detected|identified)\b",
+        r"\b(?:found|detected|identified)\s+\d+\s+(?:threat|malware|virus)",
+        r"\b(?:infected|malicious)\s+(?:file|object|item)\b",
+        r"\b(?:threat|malware|virus)\s+(?:name|id)\s*:",
+    )
+    return any(re.search(pattern, text) for pattern in patterns)
+
+
+def _file_sha256(path):
+    try:
+        digest = hashlib.sha256()
+        with Path(path).open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
 
 
 def scan_file_with_defender(path: Path, timeout_seconds=180):
     """Return (status, detail): clean, flagged, unavailable, or error."""
+    path = Path(path)
     scanner = find_defender_cli()
     if scanner is None:
         return "unavailable", "Microsoft Defender command-line scanner was not found."
+
+    # Real-time protection may intercept a file as it is written. A missing
+    # staged copy must never be interpreted as a clean scan.
+    before_hash = _file_sha256(path)
+    if before_hash is None:
+        return "flagged", "The local antivirus removed or isolated the temporary attachment before the on-demand scan began."
+
     try:
         result = subprocess.run(
-            [str(scanner), "-Scan", "-ScanType", "3", "-File", str(path), "-DisableRemediation"],
+            [str(scanner), "-Scan", "-ScanType", "3", "-File", str(path)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_seconds,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            cwd=str(scanner.parent),
         )
     except subprocess.TimeoutExpired:
-        return "error", "Microsoft Defender scan timed out."
+        return "error", "Microsoft Defender custom scan timed out before it could report a result."
     except OSError as exc:
         return "error", f"Could not start Microsoft Defender: {exc}"
 
     output = ((result.stdout or "") + "\n" + (result.stderr or "")).strip()
-    if result.returncode == 0:
-        return "clean", output or "Microsoft Defender custom scan completed without a reported detection."
-    if result.returncode == 2:
-        lower = output.lower()
-        no_threat_report = any(marker in lower for marker in (
-            "0 threats", "zero threats", "no threats", "0 malware", "no malware", "0 viruses", "no viruses"
-        ))
-        detection_report = any(marker in lower for marker in (
-            "threat found", "threat detected", "threats found", "threats detected",
-            "malware found", "malware detected", "virus found", "virus detected",
-            "viruses found", "viruses detected", "infected file", "threat name",
-        ))
-        if detection_report and not no_threat_report:
-            return "flagged", output or "Microsoft Defender reported a detection."
-        return "error", output or "Microsoft Defender reported a scan error or inconclusive result."
-    return "error", output or f"Microsoft Defender returned exit code {result.returncode}."
+    after_hash = _file_sha256(path)
 
+    # Microsoft's documented exit code 0 includes either no detection or a
+    # detection that Defender successfully remediated. Remediation is enabled
+    # here, so compare the staged file before/after to distinguish those cases.
+    if after_hash is None or after_hash != before_hash:
+        return "flagged", output or "Microsoft Defender removed or changed the staged file while remediating a detection."
+
+    if result.returncode == 0:
+        return "clean", output or "Microsoft Defender custom scan completed with no reported detection."
+
+    # Microsoft's exit code 2 can mean a detection OR a scanning error. Only
+    # classify it as a detection when Defender's output actually reports one.
+    if result.returncode == 2 and _defender_output_indicates_detection(output):
+        return "flagged", output or "Microsoft Defender reported a detection."
+
+    if result.returncode == 2:
+        detail = output or "Microsoft Defender returned exit code 2 (a scan error or a detection that was not remediated)."
+        return "error", detail[:700]
+
+    detail = output or f"Microsoft Defender returned exit code {result.returncode}."
+    return "error", detail[:700]
 
 
 def attachment_set_fingerprint(msg) -> str:
@@ -4156,9 +4230,14 @@ class NetZeroMailApp:
         if state == "flagged":
             return "BLOCKED: local antivirus reported a possible threat. Do not open or save this attachment."
         if state == "inconclusive":
-            return "NOT CLEARED: local antivirus could not complete the scan. Do not open this attachment."
+            details = [str(item.get("detail", "")).strip() for item in record.get("items", []) if isinstance(item, dict) and item.get("detail")]
+            reason = str(record.get("detail", "")).strip() or (details[0] if details else "")
+            suffix = f" Reason: {reason[:220]}" if reason else ""
+            return "NOT CLEARED: local antivirus could not complete the scan. Do not open this attachment." + suffix
         if state == "unavailable":
-            return "UNVERIFIED: Microsoft Defender's on-demand scanner was unavailable; no cloud upload was attempted."
+            reason = str(record.get("detail", "")).strip()
+            suffix = f" Reason: {reason[:220]}" if reason else ""
+            return "UNVERIFIED: Microsoft Defender's on-demand scanner was unavailable; no cloud upload was attempted." + suffix
         if state == "scanning":
             return "Local antivirus scan is running quietly in the background."
         return "Automatic local antivirus scan is queued."
@@ -4204,10 +4283,20 @@ class NetZeroMailApp:
                     state = str(record.get("status", "pending")).lower()
                     same_content = bool(fingerprint and record.get("attachment_set_sha256") == fingerprint)
 
-                    if same_content and state in {"clean", "flagged", "inconclusive"}:
+                    if same_content and state in {"clean", "flagged"}:
                         continue
-                    if same_content and state == "unavailable" and not scanner_available:
-                        continue
+                    if same_content and state in {"inconclusive", "unavailable"}:
+                        # Recheck old failed verdicts after scanner fixes, but
+                        # avoid retrying the same failure every heartbeat.
+                        checked = record.get("checked_at")
+                        try:
+                            age = (now - datetime.fromisoformat(checked)).total_seconds()
+                        except (TypeError, ValueError):
+                            age = 999999
+                        if age < 15 * 60:
+                            continue
+                        if state == "unavailable" and not scanner_available:
+                            continue
                     if same_content and state == "scanning":
                         started = record.get("started_at")
                         try:
