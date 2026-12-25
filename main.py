@@ -33,6 +33,15 @@ from tkinter import ttk, messagebox, filedialog
 from storage_tools import cleanup_safe_storage, format_bytes, get_storage_report
 
 try:
+    from scam_intel import ThreatIntel, build_report_issue_url
+except Exception as _scam_intel_import_error:
+    ThreatIntel = None
+    build_report_issue_url = None
+    _SCAM_INTEL_IMPORT_ERROR = str(_scam_intel_import_error)
+else:
+    _SCAM_INTEL_IMPORT_ERROR = ""
+
+try:
     from tkinterweb import HtmlFrame
 except Exception:
     HtmlFrame = None
@@ -74,6 +83,7 @@ SENT = BASE / "emails" / "sent"
 OUTBOX = BASE / "emails" / "outbox"
 TRASH = BASE / "emails" / "trash"
 SAVED = BASE / "emails" / "saved"
+SCAM = BASE / "emails" / "scam"
 DRAFTS = BASE / "drafts"
 RENDER_CACHE = BASE / "render_cache"
 QUARANTINE = BASE / "quarantine"
@@ -90,8 +100,15 @@ CONNECTION_LOG = LOG_DIR / "connection.log"
 # compose window, and idle storage worker.
 STORAGE_LOCK = threading.RLock()
 
-for folder in (INBOX, SENT, OUTBOX, TRASH, SAVED, DRAFTS, RENDER_CACHE, QUARANTINE):
+for folder in (INBOX, SENT, OUTBOX, TRASH, SAVED, SCAM, DRAFTS, RENDER_CACHE, QUARANTINE):
     folder.mkdir(parents=True, exist_ok=True)
+
+try:
+    SCAM_INTEL = ThreatIntel(BASE / "security") if ThreatIntel is not None else None
+except Exception as _scam_intel_start_error:
+    SCAM_INTEL = None
+    _SCAM_INTEL_IMPORT_ERROR = str(_scam_intel_start_error)
+
 if not CONTACTS_FILE.exists():
     CONTACTS_FILE.write_text('{"contacts": {}, "tombstones": {}}', encoding="utf-8")
 
@@ -757,6 +774,75 @@ def inspect_attachment(filename: str, part):
     return risk, warnings
 
 
+def is_supported_windows_security_platform(version=None):
+    """Windows 10 and 11 report NT major version 10; build 10240 is Windows 10 RTM."""
+    if os.name != "nt":
+        return False
+    try:
+        version = version or sys.getwindowsversion()
+        return int(version.major) == 10 and int(version.build) >= 10240
+    except Exception:
+        return False
+
+
+def is_process_elevated():
+    if os.name != "nt":
+        return True
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def ensure_admin_or_relaunch():
+    """Restart this app under the interactive UAC consent prompt when needed."""
+    if os.name != "nt" or is_process_elevated():
+        return True
+    if not is_supported_windows_security_platform():
+        try:
+            ctypes.windll.user32.MessageBoxW(
+                None,
+                "NetZero Mail's enhanced security features require Windows 10 or Windows 11.",
+                APP_NAME,
+                0x10,
+            )
+        except Exception:
+            pass
+        return False
+
+    if bool(getattr(sys, "frozen", False)):
+        executable = str(Path(sys.executable).resolve())
+        arguments = list(sys.argv[1:])
+    else:
+        executable = str(Path(sys.executable).resolve())
+        arguments = [str(Path(__file__).resolve()), *sys.argv[1:]]
+    parameters = subprocess.list2cmdline(arguments)
+    try:
+        shell32 = ctypes.windll.shell32
+        shell32.ShellExecuteW.restype = ctypes.c_void_p
+        result = shell32.ShellExecuteW(
+            None, "runas", executable, parameters, str(Path.cwd()), 1
+        )
+        result_code = int(result or 0)
+        if result_code > 32:
+            # The elevated replacement process owns the UI, Defender scans,
+            # updater downloads, and its PowerShell installer helper.
+            return False
+        if result_code == 5:
+            detail = "Windows denied the administrator request. Approve the UAC prompt to use Defender's on-demand scanner."
+        elif result_code == 1223:
+            detail = "The administrator request was cancelled."
+        else:
+            detail = f"Windows could not start the elevated application (ShellExecute code {result_code})."
+    except Exception as exc:
+        detail = f"Could not request administrator permission: {exc}"
+    try:
+        ctypes.windll.user32.MessageBoxW(None, detail, APP_NAME, 0x10)
+    except Exception:
+        pass
+    return False
+
+
 def find_defender_cli():
     """Find the newest installed Microsoft Defender command-line scanner."""
     if os.name != "nt":
@@ -764,6 +850,8 @@ def find_defender_cli():
 
     program_data = Path(os.environ.get("ProgramData", r"C:\ProgramData"))
     platform_dir = program_data / "Microsoft" / "Windows Defender" / "Platform"
+    if not is_supported_windows_security_platform():
+        return None
     candidates = list(platform_dir.glob("*/MpCmdRun.exe"))
 
     # Compare platform version numbers numerically. Lexical sorting can select
@@ -772,7 +860,11 @@ def find_defender_cli():
         return tuple(int(value) for value in re.findall(r"\d+", path.parent.name))
 
     candidates.sort(key=version_key, reverse=True)
-    program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+    program_files = Path(
+        os.environ.get("ProgramW6432")
+        or os.environ.get("ProgramFiles")
+        or r"C:\Program Files"
+    )
     candidates.append(program_files / "Windows Defender" / "MpCmdRun.exe")
     program_files_x86 = os.environ.get("ProgramFiles(x86)")
     if program_files_x86:
@@ -1445,9 +1537,17 @@ class MailStorage:
                 return False
 
             msg = BytesParser(policy=policy.default).parsebytes(raw)
-            save_compressed_message(raw, message_path(uidl, INBOX))
+            try:
+                scam_detection = SCAM_INTEL.analyze_message(msg) if SCAM_INTEL is not None else {"level": "clear", "reasons": [], "links": []}
+            except Exception as exc:
+                scam_detection = {"level": "unknown", "reasons": [f"Scam detection unavailable: {str(exc)[:180]}"], "links": []}
+            auto_scam = scam_detection.get("level") == "confirmed"
+            target_folder = SCAM if auto_scam else INBOX
+            save_compressed_message(raw, message_path(uidl, target_folder))
             self.data["messages"][uidl] = {
-                "folder": "inbox",
+                "folder": "scam" if auto_scam else "inbox",
+                "scam_from": "inbox" if auto_scam else None,
+                "scam_detection": scam_detection,
                 "subject": decode_header_text(msg.get("Subject", "(No subject)")),
                 "sender": decode_header_text(msg.get("From", "")),
                 "date": get_email_date(msg),
@@ -1474,12 +1574,16 @@ class MailStorage:
             info = self.data["messages"].get(uidl)
             if not info:
                 return False
-            folder_map = {"inbox": INBOX, "trash": TRASH, "saved": SAVED}
+            folder_map = {"inbox": INBOX, "trash": TRASH, "saved": SAVED, "scam": SCAM}
             folder = folder_map.get(info.get("folder"))
             if folder is None:
                 return False
             msg = BytesParser(policy=policy.default).parsebytes(raw)
             save_compressed_message(raw, message_path(uidl, folder))
+            try:
+                info["scam_detection"] = SCAM_INTEL.analyze_message(msg) if SCAM_INTEL is not None else info.get("scam_detection", {"level": "unknown"})
+            except Exception:
+                info.setdefault("scam_detection", {"level": "unknown"})
             info.update({
                 "subject": decode_header_text(msg.get("Subject", "(No subject)")),
                 "sender": decode_header_text(msg.get("From", "")),
@@ -1663,14 +1767,14 @@ class MailStorage:
         with STORAGE_LOCK:
             self.reload()
             info = self.data["messages"].get(uidl)
-            if not info or info.get("folder") not in ("inbox", "sent", "outbox"):
+            if not info or info.get("folder") not in ("inbox", "sent", "outbox", "scam"):
                 return False
-            source_folder = {"inbox": INBOX, "sent": SENT, "outbox": OUTBOX}[info.get("folder")]
-            old = message_path(uidl, source_folder)
+            source_map = {"inbox": INBOX, "sent": SENT, "outbox": OUTBOX, "scam": SCAM}
+            original_folder = info.get("folder", "inbox")
+            old = message_path(uidl, source_map[original_folder])
             new = message_path(uidl, TRASH)
             if not old.exists():
                 return False
-            original_folder = info.get("folder", "inbox")
             shutil.move(str(old), str(new))
             now = datetime.now(timezone.utc)
             info.update({
@@ -1682,6 +1786,54 @@ class MailStorage:
             })
             self.save()
             return True
+
+    def move_to_scam(self, uidl: str, analysis=None):
+        """Move an email to Scam Review while preserving its original folder."""
+        with STORAGE_LOCK:
+            self.reload()
+            info = self.data["messages"].get(uidl)
+            if not info or info.get("folder") not in ("inbox", "sent", "outbox", "saved"):
+                return False
+            source_map = {"inbox": INBOX, "sent": SENT, "outbox": OUTBOX, "saved": SAVED}
+            original_folder = info.get("folder")
+            old = message_path(uidl, source_map[original_folder])
+            new = message_path(uidl, SCAM)
+            if not old.is_file():
+                return False
+            if analysis is not None:
+                info["scam_detection"] = analysis
+            shutil.move(str(old), str(new))
+            info.update({
+                "folder": "scam",
+                "scam_from": original_folder,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            })
+            info.pop("trash_from", None)
+            info.pop("deleted_at", None)
+            info.pop("delete_after", None)
+            self.save()
+            return True
+
+    def restore_from_scam(self, uidl: str):
+        with STORAGE_LOCK:
+            self.reload()
+            info = self.data["messages"].get(uidl)
+            if not info or info.get("folder") != "scam":
+                return False
+            original_folder = info.get("scam_from", "inbox")
+            destinations = {"inbox": INBOX, "sent": SENT, "outbox": OUTBOX, "saved": SAVED}
+            if original_folder not in destinations:
+                original_folder = "inbox"
+            old = message_path(uidl, SCAM)
+            new = message_path(uidl, destinations[original_folder])
+            if not old.is_file():
+                return False
+            shutil.move(str(old), str(new))
+            info.update({"folder": original_folder, "updated_at": datetime.now(timezone.utc).isoformat()})
+            info.pop("scam_from", None)
+            self.save()
+            return True
+
     def restore(self, uidl: str):
         with STORAGE_LOCK:
             self.reload()
@@ -1689,24 +1841,32 @@ class MailStorage:
             if not info or info.get("folder") != "trash":
                 return False
             original_folder = info.get("trash_from")
-            # Repair legacy trash metadata from older builds.
-            if original_folder not in ("inbox", "sent", "outbox"):
+            destinations = {
+                "inbox": INBOX, "sent": SENT, "outbox": OUTBOX,
+                "scam": SCAM, "saved": SAVED,
+            }
+            if original_folder not in destinations:
                 if uidl.startswith("sent-"):
                     original_folder = "sent"
                 elif uidl.startswith("outbox-"):
                     original_folder = "outbox"
                 else:
                     original_folder = "inbox"
-            destination = {"inbox": INBOX, "sent": SENT, "outbox": OUTBOX}.get(original_folder, INBOX)
             old = message_path(uidl, TRASH)
-            new = message_path(uidl, destination)
+            new = message_path(uidl, destinations[original_folder])
             if not old.exists():
                 return False
             shutil.move(str(old), str(new))
-            info.update({"folder": original_folder, "deleted_at": None, "delete_after": None, "updated_at": datetime.now(timezone.utc).isoformat()})
+            info.update({
+                "folder": original_folder,
+                "deleted_at": None,
+                "delete_after": None,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            })
             info.pop("trash_from", None)
             self.save()
             return True
+
     def save_permanently(self, uidl: str):
         with STORAGE_LOCK:
             self.reload()
@@ -1743,7 +1903,7 @@ class MailStorage:
             self.reload()
             if uidl not in self.data["messages"]:
                 return
-            for folder in (INBOX, SENT, OUTBOX, TRASH, SAVED):
+            for folder in (INBOX, SENT, OUTBOX, TRASH, SAVED, SCAM):
                 message_path(uidl, folder).unlink(missing_ok=True)
             del self.data["messages"][uidl]
             self.data.setdefault("tombstones", {})[uidl] = datetime.now(timezone.utc).isoformat()
@@ -1811,7 +1971,7 @@ class MailSynchronizer:
             for uidl, number in server_map.items():
                 info = self.storage.data["messages"].get(uidl)
                 if info:
-                    folder_map = {"inbox": INBOX, "trash": TRASH, "saved": SAVED}
+                    folder_map = {"inbox": INBOX, "trash": TRASH, "saved": SAVED, "scam": SCAM}
                     folder = folder_map.get(info.get("folder"))
                     if folder is None:
                         continue
@@ -2106,6 +2266,7 @@ class NetZeroMailApp:
         self._build_ui()
         self._initialize_updater()
         self.root.after(1600, self._show_update_completion_notice)
+        self.root.after(2100, self._refresh_scam_intel_background)
         self.root.after(3500, self._start_pending_attachment_scans)
         self.root.after(60_000, self._attachment_scan_heartbeat)
         self.root.protocol("WM_DELETE_WINDOW", self.close_app)
@@ -2115,7 +2276,7 @@ class NetZeroMailApp:
         self.root.bind_all("<Control-f>", lambda _e: (self.search_entry.focus_set(), "break"))
         self.root.bind_all("<Control-n>", lambda _e: (self.compose(), "break"))
         self.root.bind_all("<Control-r>", lambda _e: (self.sync_mail(background=False), "break"))
-        for shortcut_index, shortcut_folder in enumerate(("inbox", "outbox", "sent", "trash", "saved"), start=1):
+        for shortcut_index, shortcut_folder in enumerate(("inbox", "outbox", "sent", "trash", "saved", "scam"), start=1):
             self.root.bind_all(
                 f"<Control-Key-{shortcut_index}>",
                 lambda _e, folder=shortcut_folder: (self.change_folder(folder), "break"),
@@ -2538,7 +2699,7 @@ class NetZeroMailApp:
         split.add(sidebar, weight=1)
         ttk.Label(sidebar, text="Mailboxes", font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(0, 10))
         self.folder_buttons = {}
-        for label, folder in (("Inbox", "inbox"), ("Outbox", "outbox"), ("Sent", "sent"), ("Deleted", "trash"), ("Saved Archive", "saved")):
+        for label, folder in (("Inbox", "inbox"), ("Outbox", "outbox"), ("Sent", "sent"), ("Deleted", "trash"), ("Saved Archive", "saved"), ("Scam Review", "scam")):
             button = ttk.Button(sidebar, text=label, command=lambda f=folder: self.change_folder(f))
             button.pack(fill="x", pady=3)
             self.folder_buttons[folder] = button
@@ -2591,6 +2752,15 @@ class NetZeroMailApp:
             state="disabled",
         )
         self.load_images_button.pack(side="right", padx=3)
+        self.report_scam_button = ttk.Button(
+            preview_toolbar, text="Report Scam", command=self.report_selected_scam, state="disabled"
+        )
+        self.report_scam_button.pack(side="right", padx=3)
+        self.move_scam_button = ttk.Button(
+            preview_toolbar, text="Move to Scam", command=self.move_selected_to_scam, state="disabled"
+        )
+        self.move_scam_button.pack(side="right", padx=3)
+        self.action_buttons.extend((self.report_scam_button, self.move_scam_button))
         self.preview_container = ttk.Frame(preview_frame)
         self.preview_container.pack(fill="both", expand=True)
         self.html_view = None
@@ -2706,7 +2876,7 @@ class NetZeroMailApp:
         target = filedialog.askdirectory(parent=self.root, title="Choose a folder for exported .eml files")
         if not target:
             return
-        folder_map = {"inbox": INBOX, "outbox": OUTBOX, "sent": SENT, "trash": TRASH, "saved": SAVED}
+        folder_map = {"inbox": INBOX, "outbox": OUTBOX, "sent": SENT, "trash": TRASH, "saved": SAVED, "scam": SCAM}
         exported = 0
         errors = []
         for uidl in chosen:
@@ -2742,8 +2912,8 @@ class NetZeroMailApp:
         return [uidl for uidl in self.checked_uids if uidl in visible]
 
     def delete_checked(self):
-        if self.current_folder not in ("inbox", "sent", "outbox"):
-            messagebox.showinfo("Delete Checked", "Checked deletion is available in Inbox, Outbox, and Sent.", parent=self.root)
+        if self.current_folder not in ("inbox", "sent", "outbox", "scam"):
+            messagebox.showinfo("Delete Checked", "Checked deletion is available in Inbox, Outbox, Sent, and Scam Review.", parent=self.root)
             return
         chosen = self._checked_in_folder()
         if not chosen:
@@ -2770,14 +2940,15 @@ class NetZeroMailApp:
         self.status.config(text=f"Moved {moved} email(s) to Deleted")
 
     def restore_checked(self):
-        if self.current_folder != "trash":
-            messagebox.showinfo("Restore Checked", "Open Deleted and check the emails to restore.", parent=self.root)
+        if self.current_folder not in ("trash", "scam"):
+            messagebox.showinfo("Restore Checked", "Open Deleted or Scam Review and check the emails to restore.", parent=self.root)
             return
         chosen = self._checked_in_folder()
         if not chosen:
             messagebox.showinfo("Restore Checked", "Check one or more deleted emails first.", parent=self.root)
             return
-        restored = sum(1 for uidl in chosen if self.storage.restore(uidl))
+        restore_one = self.storage.restore_from_scam if self.current_folder == "scam" else self.storage.restore
+        restored = sum(1 for uidl in chosen if restore_one(uidl))
         if restored:
             self._notify_lan_change()
         self.checked_uids.difference_update(chosen)
@@ -3408,6 +3579,11 @@ class NetZeroMailApp:
         self.current_html_source = ""
         self.message_meta_label.config(text="")
         self.load_images_button.config(state="disabled")
+        if hasattr(self, "report_scam_button"):
+            self.report_scam_button.config(state="disabled")
+        if hasattr(self, "move_scam_button"):
+            self.move_scam_button.config(state="disabled")
+            self.move_scam_button.config(text="Move to Scam")
         if self.html_view is not None:
             try:
                 self.html_view.load_html("<html><body></body></html>")
@@ -3470,6 +3646,13 @@ class NetZeroMailApp:
                 continue
 
             subject = subject_text
+            scam_info = info.get("scam_detection", {})
+            if isinstance(scam_info, dict):
+                scam_level = str(scam_info.get("level", "")).lower()
+                if scam_level == "confirmed":
+                    subject += "  [PUBLIC PHISHING MATCH]"
+                elif scam_level == "community":
+                    subject += "  [COMMUNITY REPORT]"
             if not is_read:
                 subject = "● " + subject
             if self.current_folder == "trash":
@@ -3508,6 +3691,7 @@ class NetZeroMailApp:
             "sent": "Sent",
             "trash": "Deleted",
             "saved": "Saved Archive",
+            "scam": "Scam Review",
         }
         for folder, label in folder_labels.items():
             folder_rows = self.storage.list_messages(folder)
@@ -3530,7 +3714,7 @@ class NetZeroMailApp:
         )
         checked = len(self._checked_in_folder()) if hasattr(self, "tree") else 0
         total_bytes = 0
-        for folder in (INBOX, SENT, OUTBOX, TRASH, SAVED):
+        for folder in (INBOX, SENT, OUTBOX, TRASH, SAVED, SCAM):
             try:
                 total_bytes += sum(f.stat().st_size for f in folder.glob("*.eml.gz") if f.is_file())
             except OSError:
@@ -3545,9 +3729,29 @@ class NetZeroMailApp:
         parsed = urlsplit(str(url))
         if parsed.scheme not in ("http", "https", "mailto"):
             return
+        extra_warning = ""
+        if parsed.scheme in ("http", "https") and SCAM_INTEL is not None:
+            try:
+                result = SCAM_INTEL.check_url(str(url))
+            except Exception:
+                result = {"status": "unknown"}
+            if result.get("status") == "confirmed":
+                messagebox.showerror(
+                    "Known phishing link blocked",
+                    "This website is listed in the maintained public phishing feed. NetZero Mail will not open it.\n\n"
+                    + str(result.get("domain", "")),
+                    parent=self.root,
+                )
+                return
+            if result.get("status") == "community":
+                extra_warning = (
+                    "\n\nCOMMUNITY WARNING (not independently confirmed): "
+                    + str(result.get("domain", "")) + ". Treat this link with extra caution."
+                )
         if not messagebox.askyesno(
             "Open Email Link?",
-            "Email links can lead to unsafe websites. Only continue if you trust the sender.\n\nOpen this link?\n" + str(url)[:500],
+            "Email links can lead to unsafe websites. Only continue if you trust the sender."
+            + extra_warning + "\n\nOpen this link?\n" + str(url)[:500],
             parent=self.root,
         ):
             return
@@ -3604,7 +3808,7 @@ class NetZeroMailApp:
             return
         uidl = selection[0]
         self.selected_uidl = uidl
-        folder_map = {"inbox": INBOX, "outbox": OUTBOX, "sent": SENT, "trash": TRASH, "saved": SAVED}
+        folder_map = {"inbox": INBOX, "outbox": OUTBOX, "sent": SENT, "trash": TRASH, "saved": SAVED, "scam": SCAM}
         path = message_path(uidl, folder_map[self.current_folder])
         if not path.exists():
             return
@@ -3654,8 +3858,18 @@ class NetZeroMailApp:
             self.current_email_privacy_note = privacy_note
             self.current_attachment_base_summary = summary
             scan_summary = self._attachment_scan_summary(attachments, info, msg)
+            scam_summary = self._scam_summary(msg, info)
+            self.move_scam_button.config(
+                text="Restore from Scam" if self.current_folder == "scam" else "Move to Scam",
+                state="normal",
+            )
+            try:
+                reportable = bool(SCAM_INTEL and SCAM_INTEL.analyze_message(msg).get("links"))
+            except Exception:
+                reportable = False
+            self.report_scam_button.config(state="normal" if reportable else "disabled")
             self.preview_notice.config(
-                text=" ".join(value for value in (privacy_note, summary, scan_summary) if value)
+                text=" ".join(value for value in (privacy_note, summary, scan_summary, scam_summary) if value)
             )
             self._render_current_email(allow_remote_images=False)
             self.open_email_full_window(uidl, msg)
@@ -3854,8 +4068,8 @@ class NetZeroMailApp:
             pass
 
     def delete_selected(self):
-        if self.current_folder not in ("inbox", "sent", "outbox") or not self.selected_uidl:
-            messagebox.showinfo("Delete Email", "Select an Inbox, Outbox, or Sent email first.", parent=self.root)
+        if self.current_folder not in ("inbox", "sent", "outbox", "scam") or not self.selected_uidl:
+            messagebox.showinfo("Delete Email", "Select an email in Inbox, Outbox, Sent, or Scam Review first.", parent=self.root)
             return
         if self.selected_uidl in self.outbox_inflight:
             messagebox.showinfo("Outbox Busy", "This email is being sent right now. Wait for the current attempt to finish before deleting it.", parent=self.root)
@@ -3874,10 +4088,11 @@ class NetZeroMailApp:
             self.status.config(text="Email moved to the 30-day deletion queue")
 
     def restore_selected(self):
-        if self.current_folder != "trash" or not self.selected_uidl:
+        if self.current_folder not in ("trash", "scam") or not self.selected_uidl:
             return
         uidl = self.selected_uidl
-        if self.storage.restore(uidl):
+        restored = self.storage.restore_from_scam(uidl) if self.current_folder == "scam" else self.storage.restore(uidl)
+        if restored:
             self._notify_lan_change()
             self.checked_uids.discard(uidl)
             self.selected_uidl = None
@@ -3900,7 +4115,14 @@ class NetZeroMailApp:
     def save_attachments(self):
         if not self.selected_uidl:
             return
-        folder_map = {"inbox": INBOX, "outbox": OUTBOX, "sent": SENT, "trash": TRASH, "saved": SAVED}
+        if self.current_folder == "scam":
+            messagebox.showwarning(
+                "Scam Review",
+                "Attachments in Scam Review cannot be saved directly. Restore the email only after checking that it is legitimate.",
+                parent=self.root,
+            )
+            return
+        folder_map = {"inbox": INBOX, "outbox": OUTBOX, "sent": SENT, "trash": TRASH, "saved": SAVED, "scam": SCAM}
         path = message_path(self.selected_uidl, folder_map[self.current_folder])
         if not path.exists():
             return
@@ -4218,6 +4440,131 @@ class NetZeroMailApp:
         except tk.TclError:
             self.background_job_id = None
 
+    def _scam_summary(self, message, info=None):
+        """Explain public-feed, community, and heuristic signals separately."""
+        if SCAM_INTEL is None:
+            return "Scam-intelligence feed unavailable; keep treating unexpected links cautiously."
+        try:
+            analysis = SCAM_INTEL.analyze_message(message)
+        except Exception as exc:
+            return "Scam analysis unavailable: " + str(exc)[:180]
+        level = str(analysis.get("level", "unknown")).lower()
+        reasons = " ".join(str(item) for item in analysis.get("reasons", [])[:4])
+        if level == "confirmed":
+            return "SCAM ALERT: A link matches the maintained public phishing-domain list. This message is in Scam Review. Do not open its links." + ((" " + reasons) if reasons else "")
+        if level == "community":
+            return "COMMUNITY WARNING: A link matches a user-reported domain that is not independently confirmed. Do not enter passwords or payment details." + ((" " + reasons) if reasons else "")
+        if level == "suspicious":
+            return "SUSPICIOUS MESSAGE: Link/message patterns deserve caution, but are not proof of a scam." + ((" " + reasons) if reasons else "")
+        if level == "clear":
+            return "No match was found in the currently cached public/community lists. This is not a guarantee that the email is safe."
+        return "Scam-intelligence results are currently unavailable."
+
+    def move_selected_to_scam(self):
+        if not self.selected_uidl:
+            return
+        uidl = self.selected_uidl
+        if self.current_folder == "scam":
+            if self.storage.restore_from_scam(uidl):
+                self._notify_lan_change()
+                self.selected_uidl = None
+                self.checked_uids.discard(uidl)
+                self.refresh_list()
+                self.status.config(text="Email restored from Scam Review to its previous folder.")
+            return
+        if not messagebox.askyesno(
+            "Move to Scam Review",
+            "Move this email to Scam Review? It will stay there until you restore or delete it. "
+            "This action does not submit a report or share email contents.",
+            parent=self.root,
+        ):
+            return
+        try:
+            analysis = SCAM_INTEL.analyze_message(self.current_email_msg) if SCAM_INTEL is not None else {"level": "unknown", "reasons": []}
+        except Exception:
+            analysis = {"level": "unknown", "reasons": []}
+        if self.storage.move_to_scam(uidl, analysis=analysis):
+            self._notify_lan_change()
+            self.selected_uidl = None
+            self.checked_uids.discard(uidl)
+            self.refresh_list()
+            self.status.config(text="Email moved to Scam Review.")
+
+    def report_selected_scam(self):
+        if not self.selected_uidl or SCAM_INTEL is None or build_report_issue_url is None:
+            return
+        folder_map = {"inbox": INBOX, "outbox": OUTBOX, "sent": SENT, "trash": TRASH, "saved": SAVED, "scam": SCAM}
+        path = message_path(self.selected_uidl, folder_map.get(self.current_folder, INBOX))
+        if not path.is_file():
+            return
+        try:
+            message = load_compressed_message(path)
+            analysis = SCAM_INTEL.analyze_message(message)
+            domains = sorted({
+                item.get("domain", "")
+                for item in analysis.get("links", [])
+                if item.get("domain")
+            })
+            issue_url = build_report_issue_url(domains)
+        except Exception as exc:
+            messagebox.showerror("Report Scam", str(exc), parent=self.root)
+            return
+        if not messagebox.askyesno(
+            "Review Community Scam Report",
+            "NetZero Mail will open GitHub with website domains only. No email body, subject, sender or recipient address, or attachment will be submitted. "
+            "Review the report in GitHub before pressing Submit. Community reports are unverified warnings, not confirmed threats.\n\n"
+            + "\n".join(domains),
+            parent=self.root,
+        ):
+            return
+        try:
+            webbrowser.open(issue_url)
+            self.status.config(text="GitHub report opened for review. Submit it there to share the domain-only warning with all clients.")
+        except Exception as exc:
+            messagebox.showerror("Report Scam", str(exc), parent=self.root)
+
+    def _refresh_scam_intel_background(self):
+        """Refresh shared intelligence and move public-feed matches to Scam Review."""
+        if self.shutting_down or SCAM_INTEL is None:
+            return
+
+        def completed(result):
+            def finish():
+                if self.shutting_down:
+                    return
+                self.storage.reload()
+                moved = 0
+                for uidl, _info in self.storage.list_messages("inbox"):
+                    path = message_path(uidl, INBOX)
+                    if not path.is_file():
+                        continue
+                    try:
+                        message = load_compressed_message(path)
+                        analysis = SCAM_INTEL.analyze_message(message)
+                        if analysis.get("level") == "confirmed" and self.storage.move_to_scam(uidl, analysis):
+                            moved += 1
+                    except Exception:
+                        continue
+                if moved:
+                    self._notify_lan_change()
+                if self.current_folder in ("inbox", "scam"):
+                    self.refresh_list()
+                status = str(result.get("status", "Threat intelligence checked.")) if isinstance(result, dict) else "Threat intelligence checked."
+                if moved:
+                    status += f" Moved {moved} confirmed phishing email(s) to Scam Review."
+                try:
+                    self.status.config(text=status[:300])
+                    delay = 12 * 60 * 60 * 1000 if result.get("updated") or "up to date" in status.casefold() else 15 * 60 * 1000
+                    self.root.after(delay, self._refresh_scam_intel_background)
+                except tk.TclError:
+                    pass
+            try:
+                self.root.after(0, finish)
+            except tk.TclError:
+                pass
+
+        SCAM_INTEL.start_refresh(callback=completed, force=False)
+
     def _attachment_scan_summary(self, attachments, info, message=None):
         if not attachments:
             return ""
@@ -4264,7 +4611,7 @@ class NetZeroMailApp:
         try:
             self.storage.reload()
             scanner_available = find_defender_cli() is not None
-            folder_map = {"inbox": INBOX, "trash": TRASH, "saved": SAVED}
+            folder_map = {"inbox": INBOX, "trash": TRASH, "saved": SAVED, "scam": SCAM}
             now = datetime.now(timezone.utc)
             for folder_name, folder_path in folder_map.items():
                 for uidl, info in self.storage.list_messages(folder_name):
@@ -4710,7 +5057,7 @@ class NetZeroMailApp:
 
     def _start_one_compression(self):
         self.storage.reload()
-        folder_map = {"inbox": INBOX, "outbox": OUTBOX, "sent": SENT, "trash": TRASH, "saved": SAVED}
+        folder_map = {"inbox": INBOX, "outbox": OUTBOX, "sent": SENT, "trash": TRASH, "saved": SAVED, "scam": SCAM}
         selected = self.selected_uidl
         candidate = None
         for uidl, info in self.storage.data["messages"].items():
@@ -4989,6 +5336,12 @@ def main():
                 kernel32.CloseHandle(handle)
         except Exception:
             pass
+        return
+
+    # Microsoft Defender's on-demand scanner requires an elevated token.
+    # The elevated app process also owns update downloads and launches its
+    # PowerShell installer helper with the same administrator token.
+    if not ensure_admin_or_relaunch():
         return
 
     # Old Start Menu/Desktop shortcuts and startup entries can survive an
