@@ -31,7 +31,7 @@ GITHUB_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPOSITORY}/releases
 UPDATE_ASSET_NAME = "NetZeroMail_Update.zip"
 CHECKSUM_ASSET_NAME = UPDATE_ASSET_NAME + ".sha256"
 MAX_UPDATE_BYTES = 350 * 1024 * 1024
-ALLOWED_FILES = {"main.py", "lan_sync.py", "updater.py", "storage_tools.py", "NetZeroMail.exe"}
+ALLOWED_FILES = {"main.py", "lan_sync.py", "updater.py", "storage_tools.py", "scam_intel.py", "NetZeroMail.exe"}
 
 
 # The helper waits for the app process to exit, backs up the old code/exe,
@@ -305,7 +305,7 @@ try {
     New-Item -ItemType Directory -Force -Path $backup | Out-Null
 
     if ([string]$job.mode -eq "source") {
-        $names = @("main.py", "lan_sync.py", "updater.py", "storage_tools.py")
+        $names = @("main.py", "lan_sync.py", "updater.py", "storage_tools.py", "scam_intel.py")
         $fileIndex = 0
         foreach ($name in $names) {
             $fileIndex++
@@ -792,7 +792,7 @@ class GitHubUpdater:
                         f"Preparing update files ({index} of {len(extractable)})...",
                         88 + (8.0 * index / max(1, len(extractable))),
                     )
-                required = {"main.py", "lan_sync.py", "updater.py", "storage_tools.py", "update.json"}
+                required = {"main.py", "lan_sync.py", "updater.py", "storage_tools.py", "scam_intel.py", "update.json"}
                 if not required.issubset(names):
                     raise RuntimeError("The update package is missing required NetZero Mail files.")
 
@@ -851,7 +851,7 @@ class GitHubUpdater:
         mode = "frozen" if self.frozen else "source"
         if self.frozen and (not self.executable or not (stage_dir / "NetZeroMail.exe").is_file()):
             return False, "The release does not contain an EXE update for this installation."
-        if not self.frozen and not all((stage_dir / name).is_file() for name in ("main.py", "lan_sync.py", "updater.py", "storage_tools.py")):
+        if not self.frozen and not all((stage_dir / name).is_file() for name in ("main.py", "lan_sync.py", "updater.py", "storage_tools.py", "scam_intel.py")):
             return False, "The staged source update is incomplete."
 
         helper = self.updates_dir / "apply_update.ps1"
@@ -879,6 +879,8 @@ class GitHubUpdater:
         powershell = shutil.which("powershell.exe") or shutil.which("powershell")
         if not powershell:
             return False, "PowerShell was not found; the downloaded update remains staged."
+        # NetZero Mail requests UAC elevation at startup. This detached PowerShell
+        # helper inherits the elevated parent token, including update file writes.
         creation_flags = 0
         if os.name == "nt":
             creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
