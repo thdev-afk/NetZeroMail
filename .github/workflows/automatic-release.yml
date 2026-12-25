@@ -3,6 +3,8 @@ name: Automatic NetZero Mail Build and Release
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "threat_intel/**"
   workflow_dispatch:
 
 permissions:
@@ -31,7 +33,7 @@ jobs:
       - name: Test the source before releasing
         shell: pwsh
         run: |
-          python -m py_compile main.py lan_sync.py updater.py storage_tools.py
+          python -m py_compile main.py lan_sync.py updater.py storage_tools.py scam_intel.py scripts/process_scam_report.py
           if ($LASTEXITCODE -ne 0) { throw 'Python compilation failed.' }
           python -m unittest discover -s tests -v
           if ($LASTEXITCODE -ne 0) { throw 'Unit tests failed; no release was published.' }
@@ -114,7 +116,7 @@ jobs:
 
           $bundle = Join-Path $PWD 'release_bundle'
           New-Item -ItemType Directory -Force -Path $bundle | Out-Null
-          Copy-Item main.py, lan_sync.py, updater.py, storage_tools.py -Destination $bundle
+          Copy-Item main.py, lan_sync.py, updater.py, storage_tools.py, scam_intel.py -Destination $bundle
           Copy-Item dist\NetZeroMail.exe -Destination $bundle
           @{ version = $version; product = 'NetZero Mail'; update_format = 1 } |
             ConvertTo-Json | Set-Content -Encoding ascii (Join-Path $bundle 'update.json')
