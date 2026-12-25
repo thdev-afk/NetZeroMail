@@ -398,7 +398,7 @@ catch {
     if (!$installComplete -and $backup -and (Test-Path -LiteralPath $backup -PathType Container)) {
         try {
             if ([string]$job.mode -eq "source") {
-                foreach ($name in @("main.py", "lan_sync.py", "updater.py", "storage_tools.py")) {
+                foreach ($name in @("main.py", "lan_sync.py", "updater.py", "storage_tools.py", "scam_intel.py")) {
                     $saved = Join-Path $backup $name
                     if (Test-Path -LiteralPath $saved -PathType Leaf) {
                         Copy-Item -LiteralPath $saved -Destination (Join-Path $job.install_dir $name) -Force
