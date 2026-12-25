@@ -863,7 +863,10 @@ def scan_file_with_defender(path: Path, timeout_seconds=180):
     # detection that Defender successfully remediated. Remediation is enabled
     # here, so compare the staged file before/after to distinguish those cases.
     if after_hash is None or after_hash != before_hash:
-        return "flagged", output or "Microsoft Defender removed or changed the staged file while remediating a detection."
+        detail = "Microsoft Defender removed or changed the staged file while remediating a detection."
+        if output:
+            detail += " Defender output: " + output
+        return "flagged", detail[:700]
 
     if result.returncode == 0:
         return "clean", output or "Microsoft Defender custom scan completed with no reported detection."
