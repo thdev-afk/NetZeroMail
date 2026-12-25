@@ -22,12 +22,13 @@ class VersionParsingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _version_tuple("not-a-version")
 
-    def test_storage_module_is_included_in_verified_update_package(self):
+    def test_security_modules_are_included_in_verified_update_package(self):
         self.assertIn("storage_tools.py", ALLOWED_FILES)
-        self.assertIn('$names = @("main.py", "lan_sync.py", "updater.py", "storage_tools.py")', _APPLY_SCRIPT)
-        self.assertIn('foreach ($name in @("main.py", "lan_sync.py", "updater.py", "storage_tools.py"))', _APPLY_SCRIPT)
+        self.assertIn("scam_intel.py", ALLOWED_FILES)
+        self.assertIn('$names = @("main.py", "lan_sync.py", "updater.py", "storage_tools.py", "scam_intel.py")', _APPLY_SCRIPT)
+        self.assertIn('foreach ($name in @("main.py", "lan_sync.py", "updater.py", "storage_tools.py", "scam_intel.py"))', _APPLY_SCRIPT)
         updater_source = (ROOT / "updater.py").read_text(encoding="utf-8")
-        self.assertIn('("main.py", "lan_sync.py", "updater.py", "storage_tools.py")', updater_source)
+        self.assertIn('("main.py", "lan_sync.py", "updater.py", "storage_tools.py", "scam_intel.py")', updater_source)
 
     def test_update_cleans_older_installs_and_refreshes_display_version(self):
         self.assertIn("Remove-OlderNetZeroInstalls", _APPLY_SCRIPT)
