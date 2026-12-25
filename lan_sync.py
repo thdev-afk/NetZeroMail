@@ -55,10 +55,10 @@ MAX_BLOB_COMPRESSED = 40 * 1024 * 1024
 MAX_BLOB_EXPANDED = 96 * 1024 * 1024
 MAX_MESSAGES = 20000
 MAX_CONTACTS = 10000
-FOLDER_NAMES = {"inbox", "sent", "outbox", "trash", "saved"}
+FOLDER_NAMES = {"inbox", "sent", "outbox", "trash", "saved", "scam"}
 FOLDER_DIRS = {
     "inbox": "inbox", "sent": "sent", "outbox": "outbox",
-    "trash": "trash", "saved": "saved",
+    "trash": "trash", "saved": "saved", "scam": "scam",
 }
 UIDL_RE = re.compile(r"^[\x21-\x7e]{1,512}$")
 EMAIL_RE = re.compile(r"^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$")
