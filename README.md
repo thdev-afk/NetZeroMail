@@ -2,6 +2,14 @@
 
 NetZero Mail is a Windows desktop POP3/SMTP client with local mail storage and encrypted LAN synchronization.
 
+## Automatic attachment antivirus checks
+
+When NetZero Mail receives an email with attachments, it quietly queues a background scan of a temporary local copy using Microsoft Defender Antivirus when its local command-line scanner is available. Clean temporary copies are deleted. Detections and inconclusive scans are not treated as clean; temporary copies are kept isolated in the local quarantine when possible, and NetZero blocks the normal Save Attachments action for a matching reported detection. The result is shown in the email preview. Existing received emails without a current verdict are checked in the background as well.
+
+Scan verdicts, attachment names, content fingerprints, and concise status details are saved with the email metadata and synced to paired computers through the existing encrypted LAN sync. A fingerprint ensures that a verdict is only reused for the same attachment contents. PC-specific quarantine paths and separate scan copies are never sent to other computers. The actual email and its attachments continue to use the existing encrypted mailbox sync.
+
+Attachment contents are not uploaded to a scanning website or sent to NetZero Mail's developer. NetZero Mail can request an on-demand scan from Microsoft Defender; Windows does not provide one universal on-demand API for every third-party antivirus product. If Defender's scanner is unavailable, NetZero Mail marks the attachment **unverified** rather than claiming it is safe. Windows or your installed antivirus may still perform its normal real-time check when a file is written. Keep real-time protection enabled. A clean result is not a guarantee that a file is harmless.
+
 ## Storage monitoring and cleanup
 
 NetZero Mail checks the free space on the drive containing its program and the drive containing its mail data every five minutes. When space becomes low, it first tries to reclaim space from regenerable email-render caches, abandoned updater downloads and staging folders, older update rollback copies (while retaining the newest rollback copy), and oversized application logs. The **Storage** button shows the current drive-space report and lets you run the same safe cleanup manually. The app also continues its separate idle email-compression pass.
