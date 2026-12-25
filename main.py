@@ -789,7 +789,10 @@ def is_process_elevated():
     if os.name != "nt":
         return True
     try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        shell32 = ctypes.windll.shell32
+        shell32.IsUserAnAdmin.argtypes = []
+        shell32.IsUserAnAdmin.restype = ctypes.wintypes.BOOL
+        return bool(shell32.IsUserAnAdmin())
     except Exception:
         return False
 
@@ -800,7 +803,13 @@ def ensure_admin_or_relaunch():
         return True
     if not is_supported_windows_security_platform():
         try:
-            ctypes.windll.user32.MessageBoxW(
+            user32 = ctypes.windll.user32
+            user32.MessageBoxW.argtypes = [
+                ctypes.wintypes.HWND, ctypes.wintypes.LPCWSTR,
+                ctypes.wintypes.LPCWSTR, ctypes.wintypes.UINT,
+            ]
+            user32.MessageBoxW.restype = ctypes.c_int
+            user32.MessageBoxW(
                 None,
                 "NetZero Mail's enhanced security features require Windows 10 or Windows 11.",
                 APP_NAME,
@@ -819,6 +828,11 @@ def ensure_admin_or_relaunch():
     parameters = subprocess.list2cmdline(arguments)
     try:
         shell32 = ctypes.windll.shell32
+        shell32.ShellExecuteW.argtypes = [
+            ctypes.wintypes.HWND, ctypes.wintypes.LPCWSTR,
+            ctypes.wintypes.LPCWSTR, ctypes.wintypes.LPCWSTR,
+            ctypes.wintypes.LPCWSTR, ctypes.c_int,
+        ]
         shell32.ShellExecuteW.restype = ctypes.c_void_p
         result = shell32.ShellExecuteW(
             None, "runas", executable, parameters, str(Path.cwd()), 1
@@ -837,7 +851,13 @@ def ensure_admin_or_relaunch():
     except Exception as exc:
         detail = f"Could not request administrator permission: {exc}"
     try:
-        ctypes.windll.user32.MessageBoxW(None, detail, APP_NAME, 0x10)
+        user32 = ctypes.windll.user32
+        user32.MessageBoxW.argtypes = [
+            ctypes.wintypes.HWND, ctypes.wintypes.LPCWSTR,
+            ctypes.wintypes.LPCWSTR, ctypes.wintypes.UINT,
+        ]
+        user32.MessageBoxW.restype = ctypes.c_int
+        user32.MessageBoxW(None, detail, APP_NAME, 0x10)
     except Exception:
         pass
     return False
