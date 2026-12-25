@@ -1,0 +1,42 @@
+name: Ingest NetZero Mail community scam reports
+
+on:
+  issues:
+    types: [opened, reopened]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: community-scam-intel
+  cancel-in-progress: false
+
+jobs:
+  validate-and-store:
+    if: contains(github.event.issue.body, '<!-- netzero-scam-report:v1 -->')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Validate and store domain-only report
+        env:
+          REPORT_BODY: \${{ github.event.issue.body }}
+        run: python scripts/process_scam_report.py
+      - name: Publish updated community feed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add threat_intel/community_reports.json
+          if git diff --cached --quiet; then
+            echo "No valid community indicators to publish."
+            exit 0
+          fi
+          git commit -m "security: update community-reported scam domains [skip ci]"
+          git push origin HEAD:main
